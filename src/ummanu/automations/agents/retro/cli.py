@@ -31,6 +31,7 @@ so the two harvest the same sources on separate schedules without clobbering eac
 
 from __future__ import annotations
 
+import argparse
 import copy
 import json
 import sys
@@ -38,12 +39,20 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-from ummanu.runtime.state import PRECHECK_BOARD_UNREACHABLE, PRECHECK_SKIP, AgentState, BoardUnavailable
+from ummanu.runtime.state import (
+    PRECHECK_BOARD_UNREACHABLE,
+    PRECHECK_DEFERRED,
+    PRECHECK_SKIP,
+    AgentState,
+    BoardUnavailable,
+)
 
 from ..curator import discover, harvest
 from . import search_log
 
 STATE = AgentState("retro")
+#: How many scans one precheck may settle, so transcripts that keep growing cannot hold it for ever.
+PRECHECK_SCANS = 200
 
 
 class DoneRetention(Protocol):
@@ -132,6 +141,30 @@ def _set_aside_legacy_pending(identity: dict) -> None:
     )
 
 
+def _precheck_batch(identity: dict) -> dict:
+    """The pending batch, or a fresh scan read on until it finds a turn or has nothing left to read.
+
+    A scan stops at the row limit of each source, so rows without text are settled here and the scan
+    goes on behind them. Memory files alone wake no head: their cursors stay for the next harvest.
+    """
+    if STATE.pending_file.is_file():
+        return _load_pending(identity)[1]
+    for _ in range(PRECHECK_SCANS):
+        batch = harvest.harvest(STATE, identity)
+        if batch["sessions"]:
+            return batch
+        memory = {entry["path"] for entry in batch["memory"]}
+        cursors = {source: cursor for source, cursor in batch["pending"].items() if source not in memory}
+        if not cursors:
+            return batch
+        mark = STATE.load_watermark()
+        base = {source: mark.get(source) for source in cursors}
+        scan = {**batch, "memory": [], "pending": cursors}
+        harvest.advance(STATE, harvest.pending_record(scan, identity, base), identity)
+        harvest.log_malformed(STATE, batch)
+    return batch
+
+
 def _harvest_batch(identity: dict) -> dict:
     """Replay the pending record, or publish a fresh fact-bearing one; the caller holds the lock."""
     if STATE.pending_file.is_file():
@@ -145,6 +178,7 @@ def _harvest_batch(identity: dict) -> dict:
         # Only scan cursors: settle them here. `read_pending` refuses a record with no fact-bearing
         # input, so publishing one would wedge the next tick.
         harvest.advance(STATE, record, identity)
+    harvest.log_malformed(STATE, batch)
     return batch
 
 
@@ -201,18 +235,25 @@ def cmd_advance() -> int:
 
 
 def cmd_precheck(retention: DoneRetention | None = None) -> int:
-    """Exit 0 for new turns, PRECHECK_SKIP for none, PRECHECK_BOARD_UNREACHABLE when the board is down.
+    """Exit 0 for new turns, PRECHECK_SKIP for none, PRECHECK_DEFERRED while another run holds the lock,
+    PRECHECK_BOARD_UNREACHABLE when the board is down.
 
     The gate (scripts/ummanu-agent-gate.sh) retries the last one instead of spending the day's run, and
     treats any other code, a refused pending record or a crash, as an error rather than a skip.
     """
     try:
-        identity = harvest.current_identity()
-        _set_aside_legacy_pending(identity)
-        _cleanup_done(retention)
-        batch = (
-            _load_pending(identity)[1] if STATE.pending_file.is_file() else harvest.harvest(STATE, identity)
-        )
+        try:
+            identity = harvest.current_identity()
+            _set_aside_legacy_pending(identity)
+            with STATE.lock():
+                _cleanup_done(retention)
+                batch = _precheck_batch(identity)
+                waiting = STATE.pending_file.is_file()
+        except SystemExit as busy:
+            if busy.code:
+                raise
+            # A live run holds the lock; its refusal exits 0, which the gate would read as work.
+            return PRECHECK_DEFERRED
     except BoardUnavailable as e:
         # Not retro's failure, but the day's run has not happened: logged so the loss is visible in
         # runs.jsonl.
@@ -224,7 +265,8 @@ def cmd_precheck(retention: DoneRetention | None = None) -> int:
         STATE.log_run("precheck", result="pending-refused", error=str(e))
         print(f"retro: {e}", file=sys.stderr)
         return 1
-    if batch["sessions"]:
+    # A pending record of memory files alone is work too: until it is advanced, no new turn is read.
+    if batch["sessions"] or waiting:
         STATE.log_run("precheck", result="change")
         return 0
     STATE.log_run("precheck", result="no-change")
@@ -253,11 +295,26 @@ def cmd_status() -> int:
     return 0
 
 
+COMMANDS = ("harvest", "advance", "precheck", "sessions", "status", "log-proposal")
+
+
 def main(argv=None, *, retention: DoneRetention | None = None) -> int:
     argv = list(argv or [])
     cmd = argv[0] if argv else "help"
+    if cmd not in COMMANDS:
+        print(__doc__)
+        return 0 if cmd in ("help", "-h", "--help") else 2
+    # Parsed before the command runs: `harvest --help` must not retire Done cards.
+    parser = argparse.ArgumentParser(prog=f"python3 -P -m ummanu automations retro {cmd}")
     if cmd == "harvest":
-        return cmd_harvest("--json" in argv, retention)
+        parser.add_argument("--json", action="store_true")
+    if cmd == "log-proposal":
+        parser.add_argument(
+            "--ref", required=True, action="append", help="board card reference filed this run (repeatable)"
+        )
+    ns = parser.parse_args(argv[1:])
+    if cmd == "harvest":
+        return cmd_harvest(ns.json, retention)
     if cmd == "advance":
         return cmd_advance()
     if cmd == "precheck":
@@ -266,17 +323,7 @@ def main(argv=None, *, retention: DoneRetention | None = None) -> int:
         return cmd_sessions()
     if cmd == "status":
         return cmd_status()
-    if cmd == "log-proposal":
-        import argparse
-
-        p = argparse.ArgumentParser(prog="ummanu automations retro log-proposal")
-        p.add_argument(
-            "--ref", required=True, action="append", help="board card reference filed this run (repeatable)"
-        )
-        ns = p.parse_args(argv[1:])
-        return cmd_log_proposal(ns.ref)
-    print(__doc__)
-    return 0 if cmd in ("help", "-h", "--help") else 2
+    return cmd_log_proposal(ns.ref)
 
 
 if __name__ == "__main__":

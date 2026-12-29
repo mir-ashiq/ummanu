@@ -27,6 +27,7 @@ from ummanu.memory.canon import (
 )
 from ummanu.memory_errors import (
     MemoryExportPublishError,
+    MemoryFactExistsError,
     MemoryLockError,  # noqa: F401  # Public compatibility re-export.
     MemoryPermissionError,
     MemoryProtocolError,  # noqa: F401  # Public compatibility re-export.
@@ -101,9 +102,10 @@ def propose_memory_fact(
     _ensure_proposer_actor(actor)
     scope_dir = _scope_dir(scope)
     slug = _clean_slug(slug)
-    supersede_ids = _normalize_supersedes(scope_dir, supersedes or [])
+    raw = _read_fact_file(fact_file)
+    supersede_ids = _normalize_supersedes(scope_dir, supersedes or _declared_supersedes(raw))
     fact_text, fact_source = _prepare_fact_text(
-        fact_file,
+        raw,
         actor=actor,
         source=source,
         tags=tags or [],
@@ -205,7 +207,7 @@ def supersede_memory_fact(
     if not supersede_ids:
         raise MemoryValidationError("supersede requires at least one superseded fact")
     fact_text, fact_source = _prepare_fact_text(
-        fact_file,
+        _read_fact_file(fact_file),
         actor=actor,
         source=source,
         tags=tags or [],
@@ -401,15 +403,16 @@ def _normalize_supersedes(scope_dir: str, supersedes: list[str]) -> tuple[str, .
     return tuple(normalized)
 
 
-def _prepare_fact_text(
-    fact_file: Path,
-    *,
-    actor: str,
-    source: str | None,
-    tags: list[str],
-    pinned: bool,
-    supersedes: tuple[str, ...],
-) -> tuple[str, str]:
+def _declared_supersedes(raw: str) -> list[str]:
+    """The facts the file's own `supersedes` key replaces; the option overrides it."""
+    declared = _split_fact(raw)[0].get("supersedes")
+    items = [declared] if isinstance(declared, str) else declared or []
+    if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+        raise MemoryValidationError("fact supersedes must be text or a flat list of fact ids")
+    return items
+
+
+def _read_fact_file(fact_file: Path) -> str:
     try:
         raw = fact_file.expanduser().read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -420,7 +423,18 @@ def _prepare_fact_text(
         raise MemoryValidationError(f"could not decode fact file {fact_file}: {exc}") from None
     if not raw.strip():
         raise MemoryValidationError("fact file is empty")
+    return raw
 
+
+def _prepare_fact_text(
+    raw: str,
+    *,
+    actor: str,
+    source: str | None,
+    tags: list[str],
+    pinned: bool,
+    supersedes: tuple[str, ...],
+) -> tuple[str, str]:
     metadata, body = _split_fact(raw)
     fact_source = source or str(metadata.get("source") or "")
     if not fact_source:
@@ -430,6 +444,7 @@ def _prepare_fact_text(
     metadata["source"] = fact_source
     if tags:
         metadata["tags"] = tags
+    _require_text_tags(metadata.get("tags"))
     if pinned:
         metadata["pinned"] = True
     if supersedes:
@@ -437,6 +452,13 @@ def _prepare_fact_text(
     if "created" not in metadata:
         metadata["created"] = time.strftime("%Y-%m-%d", time.gmtime())
     return _join_fact(metadata, body), fact_source
+
+
+def _require_text_tags(tags: Any) -> None:
+    if tags is None or isinstance(tags, str):
+        return
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        raise MemoryValidationError("fact tags must be text or a flat list of tags")
 
 
 def _split_fact(text: str) -> tuple[dict[str, Any], str]:
@@ -636,15 +658,17 @@ def _write_locked(
     target = facts_dir / scope_dir / f"{slug}.md"
     supersedes = tuple(str(item) for item in proposal.get("supersedes", []))
 
+    fact_text = str(proposal["fact_text"])
     if target.exists():
-        raise MemoryValidationError(f"memory fact already exists: {fact_id}")
+        # Only the writer can compare the prepared fact and the canon under the same lock.
+        same_content = target.is_file() and target.read_bytes() == fact_text.encode("utf-8")
+        raise MemoryFactExistsError(fact_id, same_content=same_content)
     supersede_paths = _supersede_paths(facts_dir, supersedes)
     if op == "supersede" and not supersede_paths:
         raise MemoryValidationError("supersede requires at least one superseded fact")
     if fact_id in supersedes:
         raise MemoryValidationError("new fact cannot supersede itself")
 
-    fact_text = str(proposal["fact_text"])
     # `state/memory` leaves the host with the next checkpoint, so the fact passes the same secret gate.
     if redact(fact_text) != fact_text:
         raise MemoryValidationError(f"secret detected in memory fact: {fact_id}")

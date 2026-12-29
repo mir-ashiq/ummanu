@@ -223,6 +223,41 @@ class CanonCase(unittest.TestCase):
         )
 
 
+class DeclaredSupersedesTests(CanonCase):
+    """`supersedes` in the fact file replaces facts like the option does."""
+
+    def propose(self, declared: str, supersedes: list[str] | None = None):
+        text = f"---\nsource: {ACTOR}\nsupersedes: {declared}\n---\nthe new fact\n"
+        return propose_memory_fact(
+            self.data_dir,
+            actor=ACTOR,
+            scope="global",
+            slug="new",
+            fact_file=self.fact_file(text),
+            supersedes=supersedes,
+        )
+
+    def test_the_key_alone_removes_the_old_fact(self):
+        for declared in ("old", "[old]", "global/old"):
+            with self.subTest(declared=declared):
+                self.seed({"global/old.md": "the old fact\n"})
+                (self.facts / "global" / "new.md").unlink(missing_ok=True)
+                proposal = self.propose(declared)
+                self.assertEqual(proposal.supersedes, ("global/old",))
+                commit_memory_proposal(
+                    self.data_dir, self.instance, actor=ACTOR, propose_id=proposal.propose_id
+                )
+                self.assertTrue((self.facts / "global" / "new.md").is_file())
+                self.assertFalse((self.facts / "global" / "old.md").exists())
+
+    def test_the_option_overrides_the_key_and_an_unusable_key_is_refused(self):
+        self.assertEqual(self.propose("old", ["other"]).supersedes, ("global/other",))
+        self.assertEqual(self.propose("''").supersedes, ())
+        for declared in ("7", "{old: 1}", "[7]"):
+            with self.subTest(declared=declared), self.assertRaisesRegex(MemoryValidationError, "supersedes"):
+                self.propose(declared)
+
+
 class AllOrNothingWriteTests(CanonCase):
     """Acceptance 2: a failed or crashed write leaves the canon byte-identical."""
 
@@ -828,8 +863,69 @@ class FactFormatRoundTripTests(CanonCase):
             with self.assertRaises(MemoryValidationError):
                 parse_fact_text(exported["text"], exported["path"])
 
+    def test_tags_yaml_reads_as_other_types_are_stored_and_indexed_as_written(self):
+        written = {}
+        cases = (
+            ("typed", "tags: [web, 8787, on, 2026-01-02, 1:30]"),
+            ("scalar", "tags: 8787"),
+            ("merged", "<<: {tags: [web, 8787]}"),
+        )
+        for slug, tags in cases:
+            proposal = propose_memory_fact(
+                self.data_dir,
+                actor=ACTOR,
+                scope="global",
+                slug=slug,
+                fact_file=self.fact_file(f"---\nsource: {ACTOR}\n{tags}\n---\nBody\n"),
+            )
+            commit_memory_proposal(self.data_dir, self.instance, actor=ACTOR, propose_id=proposal.propose_id)
+            text = (self.facts / "global" / f"{slug}.md").read_text(encoding="utf-8")
+            written[slug] = (
+                yaml.safe_load(text.split("---\n")[1])["tags"],
+                parse_fact_text(text, "x.md")["tags"],
+            )
+
+        self.assertEqual(
+            written,
+            {
+                "typed": (["web", "8787", "on", "2026-01-02", "1:30"], "web,8787,on,2026-01-02,1:30"),
+                "scalar": ("8787", "8787"),
+                "merged": (["web", "8787"], "web,8787"),
+            },
+        )
+
+    def test_a_nested_tag_is_refused_by_the_writer(self):
+        for tags in ("[web, [a, b]]", "[{a: b}]", "{a: b}", "&loop [web, *loop]"):
+            with self.subTest(tags=tags), self.assertRaisesRegex(MemoryValidationError, "flat list"):
+                propose_memory_fact(
+                    self.data_dir,
+                    actor=ACTOR,
+                    scope="global",
+                    slug="nested",
+                    fact_file=self.fact_file(f"---\nsource: {ACTOR}\ntags: {tags}\n---\nBody\n"),
+                )
+
 
 class FactVerificationTests(CanonCase):
+    def test_stored_facts_with_tags_that_are_not_text_verify(self):
+        self.seed(
+            {
+                "global/typed.md": f"---\nsource: {ACTOR}\ntags: [web, 8787, on]\n---\nBody\n",
+                "global/nested.md": f"---\nsource: {ACTOR}\ntags: [web, [a, 1]]\n---\nBody\n",
+                "global/explicit.md": f"---\nsource: {ACTOR}\ntags: !!int 8787\n---\nBody\n",
+            }
+        )
+        write_index(
+            self.memory_dir / "index.sqlite",
+            {fact_id: path.read_bytes().decode("utf-8") for fact_id, path in canon.fact_files(self.facts)},
+        )
+        export_memory_snapshot(self.data_dir, self.instance)
+
+        report = verify_memory_journal(self.data_dir, self.instance)
+
+        self.assertEqual(report.findings, ())
+        self.assertTrue(report.ok)
+
     def test_malformed_fact_is_a_verification_finding_after_export(self):
         write_index(
             self.memory_dir / "index.sqlite",

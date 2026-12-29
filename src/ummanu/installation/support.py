@@ -21,19 +21,35 @@ def _run(
     argv: list[str],
     *,
     label: str,
-    timeout: int = 120,
+    timeout: float = 120,
+    interrupt_grace: float | None = None,
     cwd: Path | None = None,
     environment: dict[str, str] | None = None,
 ) -> str:
+    """The command's stdout, or `InstallError` under `label`.
+
+    At `timeout` the command is killed; with `interrupt_grace` it is interrupted, and killed only when it
+    is still running that many seconds later.
+    """
     # No instance checkout exists yet to cross into, so only the Git environment is scrubbed.
     child_environment = state_repo.git_env()
     if environment:
         child_environment.update(environment)
     try:
-        completed = _proc.run(argv, timeout=timeout, env=child_environment, cwd=cwd)
+        if interrupt_grace is None:
+            completed = _proc.run(argv, timeout=timeout, env=child_environment, cwd=cwd)
+        else:
+            completed = _proc.run_interrupting(
+                argv, timeout=timeout, grace=interrupt_grace, env=child_environment, cwd=cwd
+            )
     except FileNotFoundError:
         raise InstallError(f"{label}: command not found") from None
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        # Only the program is named: the arguments may carry a remote's address.
+        raise InstallError(
+            f"{label}: {argv[0]} reached its {timeout:g} s time limit and was stopped"
+        ) from None
+    except OSError:
         raise InstallError(f"{label}: command could not run") from None
     if completed.returncode:
         detail = state_repo.git_failure_detail(completed, fallback=f"exited {completed.returncode}")

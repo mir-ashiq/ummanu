@@ -641,7 +641,9 @@ class Supervisor:
     # -- the head's pty --------------------------------------------------------------------
 
     def _read_head(self) -> None:
-        while True:
+        # At most one buffer per call: a head that prints without a pause must not hold off the tick.
+        limit = self._output_total + protocol.OUTPUT_BUFFER_BYTES
+        while self._output_total < limit:
             try:
                 chunk = os.read(self._master, _READ_CHUNK)
             except BlockingIOError:
@@ -1221,8 +1223,26 @@ class Supervisor:
 
     # -- ending ----------------------------------------------------------------------------
 
+    def _read_last_output(self) -> None:
+        """Read what the head printed after the loop's last read, until the terminal is empty or closed.
+
+        At most one output buffer: a process that the head left behind may keep printing.
+        """
+        if self._master < 0:
+            return
+        limit = self._output_total + protocol.OUTPUT_BUFFER_BYTES
+        while self._output_total < limit:
+            try:
+                chunk = os.read(self._master, _READ_CHUNK)
+            except OSError:
+                return
+            if not chunk:
+                return
+            self._record_output(chunk)
+
     def _finish(self) -> int:
         status = int(self._head_status or 0)
+        self._read_last_output()
         self._finish_delivery(protocol.DELIVERY_FAILED, "the head exited before the delivery finished")
         self._flush_progress()
         if self._turn_open:

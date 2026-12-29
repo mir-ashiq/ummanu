@@ -21,6 +21,7 @@ import json
 import os
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -248,7 +249,7 @@ class ProductRun:
 
     def in_doubt(self, reason: str) -> ProductRun:
         """The same run, recorded as one whose ownership could not be resolved."""
-        return replace(self, phase=UNRESOLVED, unresolved_reason=reason)
+        return replace(self, phase=UNRESOLVED, unresolved_reason=reason, ended=False)
 
     def settled_as(
         self,
@@ -259,9 +260,14 @@ class ProductRun:
         exit_status: dict[str, Any] | None = None,
         result: dict[str, Any] | None = None,
     ) -> ProductRun:
-        """The same run, settled. Idempotent: an already-settled run keeps its first settlement."""
+        """The same run, settled. Idempotent: an already-settled run keeps its first settlement.
+
+        So does one put in doubt after it: its `product_run.finished` event may be published already.
+        """
         if self.ended:
             return self
+        if self.settled_state:
+            return replace(self, phase=SETTLED, unresolved_reason="", ended=True)
         return replace(
             self,
             phase=SETTLED,
@@ -409,10 +415,14 @@ class RunStore:
         request_id: str,
         build: Any,
         *,
+        admit: Callable[[], None] | None = None,
         operation: str = "",
         fingerprint: str = "",
     ) -> tuple[ProductRun, bool]:
         """The run this request id owns, creating it under the lock when it owns none yet.
+
+        `admit` raises when the card may carry no new run. It is asked under the lock, so of two starts
+        that both passed the earlier gate only one creates a run.
 
         `build` gets a fresh run id and returns the record, so every path is durable before any
         process exists. The boolean is True only for the call that created the run; a repeat spawns
@@ -423,6 +433,8 @@ class RunStore:
             existing = self.by_request(request_id, operation=operation, fingerprint=fingerprint)
             if existing is not None:
                 return existing, False
+            if admit is not None:
+                admit()
             run = build(new_run_id())
             if not isinstance(run, ProductRun):
                 raise RunStoreError("a product run record is built as a ProductRun")
@@ -439,11 +451,36 @@ class RunStore:
             return run, True
 
     def save(self, run: ProductRun) -> ProductRun:
-        """Replace one run's record. Taken under the same lock every other write is."""
+        """Replace one run's record. Taken under the same lock every other write is.
+
+        A run that has ended is not moved to ``raising`` or ``raised``: its deadline can pass while its
+        starter still works, and the card may already carry the next run. The refused starter ends its head.
+        """
         self._prepare()
         with file_lock(self.lock_path):
+            if run.phase in (RAISING, RAISED):
+                current = self.get(run.run_id)
+                if current is not None and current.ended:
+                    raise RunStoreError(f"product run {run.run_id} has already ended, so it raises no head")
             self._write(run)
         return run
+
+    def doubt(self, run_id: str, reason: str, *, phase: str, spawned: bool) -> ProductRun:
+        """Record that a run's head could not be confirmed stopped, on the record as it is stored now.
+
+        A run that has left the `phase` the caller judged is returned as it is, unless the caller
+        `spawned` the head itself: then the head is real, also under a run that has ended since.
+        """
+        self._prepare()
+        with file_lock(self.lock_path):
+            current = self.get(run_id)
+            if current is None:
+                raise RunStoreError(f"there is no product run {run_id!r} to put in doubt")
+            if current.phase != phase and not spawned:
+                return current
+            doubted = current.in_doubt(reason)
+            self._write(doubted)
+            return doubted
 
     def settle(
         self,
@@ -454,14 +491,19 @@ class RunStore:
         now: float,
         exit_status: dict[str, Any] | None = None,
         result: dict[str, Any] | None = None,
+        phase: str = "",
     ) -> tuple[ProductRun, bool]:
-        """Record a run's terminal state exactly once. True means this caller owes the terminal event."""
+        """Record a run's terminal state exactly once. True means this caller owes the terminal event.
+
+        `phase` is the one the caller judged the run in. A run that has left it since is returned as it
+        is, not settled: its starter may have raised a head the caller did not see.
+        """
         self._prepare()
         with file_lock(self.lock_path):
             current = self.get(run_id)
             if current is None:
                 raise RunStoreError(f"there is no product run {run_id!r} to settle")
-            if current.ended:
+            if current.ended or (phase and current.phase != phase):
                 return current, False
             settled = current.settled_as(state, reason, now=now, exit_status=exit_status, result=result)
             self._write(settled)

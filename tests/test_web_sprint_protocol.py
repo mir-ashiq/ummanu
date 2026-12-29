@@ -484,7 +484,7 @@ class OptionsTests(SprintProtocolFixture):
 class SprintStateTests(SprintProtocolFixture):
     """Criterion 6: enough of one sprint to watch it, and three launch states told apart."""
 
-    def _observer_record(self, reference: str, *, alive: bool) -> None:
+    def _observer_record(self, reference: str, *, alive: bool, fallback_head: str = "") -> None:
         run_id = "obs-run-1"
         pid_file = self.data_dir / "dispatcher" / "observer.pid"
         publish_heartbeat(
@@ -506,6 +506,7 @@ class SprintStateTests(SprintProtocolFixture):
                     "launched_at": 1.0,
                     "launches": 1,
                     "bound": True,
+                    "fallback_head": fallback_head,
                 }
             }
         )
@@ -568,6 +569,21 @@ class SprintStateTests(SprintProtocolFixture):
         observer = self.reads().sprint_state(reference)["work"]["head_profiles"]["observer"]
 
         self.assertEqual((observer["profile"], observer["via"]), (OBSERVER_PROFILE, "launched"))
+
+    def test_an_observer_on_a_fallback_head_is_named_by_the_head_that_runs(self) -> None:
+        reference = self.reference_of(self.create())
+        self._observer_record(reference, alive=True, fallback_head=WORKER_PROFILE)
+
+        document = self.reads().sprint_state(reference)
+
+        observer, launch = document["work"]["head_profiles"]["observer"], document["observer"]["launch"]
+        self.assertEqual(
+            (observer["profile"], observer["via"], observer["model"]), (WORKER_PROFILE, "launched", "opus")
+        )
+        self.assertEqual(launch["record"]["head"], WORKER_PROFILE)
+        self.assertIn(WORKER_PROFILE, launch["reason"])
+        self.assertIn(f"a fallback of {OBSERVER_PROFILE}", launch["reason"])
+        self.assertEqual(document["observer"]["declared"]["profile"], OBSERVER_PROFILE)
 
     def test_a_head_registry_nobody_can_read_blanks_only_the_profiles(self) -> None:
         reference = self.reference_of(self.create())
@@ -1510,12 +1526,14 @@ class WaitingSourceIsolationTests(SprintWorkFixture):
             payload = {"phase": "production", "records": {}, "observers": {}, "post_merge_watches": watched}
             state.write_text(json.dumps(payload), encoding="utf-8")
 
+        watch["last_state"] = "waiting for run 777"
         write({card: watch})
         for operation, work in self._work(reference):
             with self.subTest(operation=operation):
                 waiting = work["waiting"]
                 self.assertEqual(waiting["state"], sprint_waits.WAITING_WAITING)
                 self.assertIn(f"watching the CI of {sha[:12]} on main since 2026-09-05T23:13:20Z", waiting["reason"])
+                self.assertIn(watch["last_state"], waiting["reason"])
                 self.assertEqual(waiting["card"], card)
 
         write({card: {**watch, "result": {"result": "green"}}})
@@ -1948,6 +1966,20 @@ class ClosedSprintTruthTests(SprintProtocolFixture):
                 self.assertEqual({field: entry["budget"][field] for field in fields}, expected)
 
 
+@contextlib.contextmanager
+def asked_references(board: Any) -> Any:
+    """The reference sets the committed audit was read for, `None` for a read of the whole of it."""
+    audit_type = type(task_audit_for(board))
+    original, asked = audit_type.events, []
+
+    def recording(audit, *args, **kwargs):
+        asked.append(kwargs.get("references"))
+        return original(audit, *args, **kwargs)
+
+    with mock.patch.object(audit_type, "events", recording):
+        yield asked
+
+
 class CommentFixture(SprintProtocolFixture):
     """One open sprint and the pieces both comment suites drive.
 
@@ -2273,6 +2305,30 @@ class CommentDeliveryTests(CommentFixture):
                 delivery = self.delivery_of(self.comment_id)
                 self.assertEqual(delivery["state"], DELIVERY_UNKNOWN)
                 self.assertIn("evt_gone", delivery["reason"])
+
+    def test_the_read_asks_the_audit_for_this_sprint_only(self) -> None:
+        self.delivery_record(acknowledged_through=self.comment_id)
+        with asked_references(self.board) as asked:
+            self.assertEqual(self.delivery_of(self.comment_id)["state"], DELIVERY_HANDED_OVER)
+        self.assertEqual(asked, [{self.reference}])
+
+    def test_a_cursor_on_a_card_that_left_the_sprint_is_still_placed(self) -> None:
+        moved = {"event_id": "evt_moved_away", "kind": "moved", "ref": "ummanu-9009", "outcome": "success"}
+        task_audit_for(self.board).append("evt_moved_away", {"request_id": "evt_moved_away", **moved})
+        for state, cursor in (
+            (DELIVERY_HANDED_OVER, {"acknowledged_through": "evt_moved_away"}),
+            (DELIVERY_WAITING, {"stage": "awaiting_ack", "through_event": "evt_moved_away", "delivery_id": "d"}),
+        ):
+            with self.subTest(state=state):
+                self.delivery_record(**cursor)
+                with asked_references(self.board) as asked:
+                    self.assertEqual(self.delivery_of(self.comment_id)["state"], state)
+                self.assertEqual(asked, [{self.reference}, {self.reference, "ummanu-9009"}])
+
+    def test_a_sprint_board_nobody_can_read_leaves_the_comment_saved(self) -> None:
+        with mock.patch.object(sprints_module.SprintReader, "list", side_effect=TaskError("backend_unavailable", "down", 1)):
+            document = self.reads().sprint_comment_delivery(self.reference, self.comment_id)
+        self.assertEqual(document["comment"]["state"], COMMENT_SAVED)
 
     def test_the_states_are_the_six_and_none_of_them_is_acceptance(self) -> None:
         """Criterion 5, as a property of the vocabulary rather than of one document.
@@ -2911,6 +2967,16 @@ class SourceIsolationMatrixTests(SprintWorkFixture):
             ),
         )
 
+    def test_an_unreadable_audit_is_not_dated_by_a_retired_journal_file(self) -> None:
+        retired = self.data_dir / "board" / "events.ndjson"
+        retired.parent.mkdir(parents=True, exist_ok=True)
+        retired.write_text("", encoding="utf-8")
+        with self._journal_refuses():
+            source = self.reads().sprint_state(self.reference)["journal"]["source"]
+        self.assertEqual(
+            (source["state"], source["observed_at"], source["data_age_seconds"]), ("unavailable", None, None)
+        )
+
     def test_the_pipeline_alone_refuses(self) -> None:
         self._assert_sections(
             ("pipeline",),
@@ -3246,6 +3312,15 @@ class CloseOperationTests(CloseFixture):
         self.assertEqual(validate(later, "web-sprint", later["kind"]), [])
         self.assertEqual(later["close"], answered["result"]["close"])
 
+    def test_the_result_asks_the_audit_for_this_sprint_only(self) -> None:
+        answered = self.close()
+
+        with asked_references(self.board) as asked:
+            later = self.reads().sprint_close_result(self.reference, answered["event_id"])
+
+        self.assertEqual(later["close"]["state"], sprint_sections.CLOSE_RECORDED)
+        self.assertEqual(asked, [{self.reference}])
+
     def test_the_operation_re_decides_nothing_and_the_writer_keeps_every_rule(self) -> None:
         """A close short of a decision is refused by the writer, before anything at all is written."""
         with self.assertRaises(ValidationRefused) as refused:
@@ -3278,6 +3353,37 @@ class CloseOperationTests(CloseFixture):
         self.assertEqual(self.knowledge(), documents)
         self.assertEqual(self.knowledge_writes(), writes)
         self.assertEqual([event["event_id"] for event in self.audit_events()], events)
+
+    def test_another_close_of_a_closed_sprint_is_refused_and_changes_nothing(self) -> None:
+        first = self.close()
+        writes = self.knowledge_writes()
+        events = [event["event_id"] for event in self.audit_events()]
+        sprint = self.reads().sprint_state(self.reference)["sprint"]["value"]
+
+        with self.assertRaises(OwnerConflict) as refused:
+            self.close(
+                request_id="close-2",
+                reason="another reason",
+                closeout="another account\n",
+                decisions={
+                    "issues": [
+                        {
+                            "ref": "issue:open",
+                            "verdict": "already_closed",
+                            "actual": "resolved",
+                            "reason": "the first close resolved it",
+                        },
+                        {"ref": "issue:second", "verdict": "open", "reason": "still not reached"},
+                    ],
+                    "cards": [],
+                },
+            )
+
+        self.assertIn(first["event_id"], refused.exception.message)
+        self.assertIn(self.REASON, refused.exception.message)
+        self.assertEqual(self.knowledge_writes(), writes)
+        self.assertEqual([event["event_id"] for event in self.audit_events()], events)
+        self.assertEqual(self.reads().sprint_state(self.reference)["sprint"]["value"], sprint)
 
     def test_a_repeat_that_states_another_closeout_is_refused(self) -> None:
         """Compared exactly, and never by containment.
@@ -3348,6 +3454,32 @@ class CloseoutTests(CloseFixture):
             committed["payload"]["document"], answered["result"]["close"]["closeout"]["document"]
         )
         self.assertEqual(committed["payload"]["close_request_id"], "close-1")
+
+    def test_a_close_after_a_reopen_on_the_same_day_keeps_the_first_closeout(self) -> None:
+        from ummanu.sprint_observer import head_choice
+        from ummanu.sprints import SprintWriter
+
+        undecided = [
+            {"ref": ref, "verdict": "open", "reason": "not reached"} for ref in ("issue:open", "issue:second")
+        ]
+        first = self.close(decisions=self.decisions(issues=undecided))
+        SprintWriter(self.board, data_dir=self.data_dir, instance=self.instance).reopen(
+            observer=head_choice(OBSERVER_PROFILE), role="po", actor="operator", reference=self.reference
+        )
+        again = {
+            "request_id": "close-2",
+            "closeout": "The second account.\n",
+            "decisions": {"issues": undecided, "cards": []},
+        }
+        second = self.close(**again)
+        repeated = self.close(**again)
+
+        documents = [answer["result"]["close"]["closeout"]["document"] for answer in (first, second)]
+        self.assertEqual(sorted(self.knowledge()), sorted(set(documents)))
+        self.assertEqual(len(set(documents)), 2)
+        self.assertIn(CLOSEOUT_BODY.strip(), self.closeout_text(documents[0]))
+        self.assertIn("The second account.", self.closeout_text(documents[1]))
+        self.assertEqual(repeated["result"]["close"]["closeout"]["document"], documents[1])
 
     def test_a_closeout_this_installation_cannot_write_is_refused_before_anything_is(self) -> None:
         """The preflight: a knowledge path the writer cannot write refuses, and nothing is written.

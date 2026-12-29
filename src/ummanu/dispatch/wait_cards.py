@@ -44,6 +44,7 @@ from ummanu.dispatch.po_delivery import deliver, open_successor
 from ummanu.dispatch.state import (
     DispatcherRecord,
     attempt_request_id as _attempt_request_id,
+    latest_claim_attempt,
     new_attempt_id as _new_attempt_id,
     record_attempt as _record_attempt,
     request_token,
@@ -59,6 +60,7 @@ PO_SUCCESSOR = "po-successor"
 DEPENDENT_COMMENT = "dependent-comment"
 DEPENDENT_BLOCKED = "dependent-blocked"
 CARD_COMMENT = "card-comment"
+
 TERMINAL_MOVE = "terminal"
 WAIT_MALFORMED_ACTION = "wait-malformed-blocked"
 #: The fields of a run the wait reads, and the one status that ends it.
@@ -393,19 +395,46 @@ def _observe_card(runtime: Any, spec: WaitSpec, state: WaitState, now: datetime)
             raise _Unreachable(f"card {target.ref} does not exist") from None
         raise _Transient(f"card {target.ref} could not be read: {exc.message}") from None
     column = str(card.get("state") or "")
-    if column not in target.states:
-        _observed(state, f"{target.ref} is {column}", now)
-        return None
-    summary = f"{target.ref} reached {column}"
+    # The first entry since the wait was created counts, also when the card has left the state again: a
+    # tick may come too late to see it there.
+    try:
+        reached, entered = _first_entry(runtime, spec)
+    except TaskError as exc:
+        if column not in target.states:
+            raise _Transient(f"the audit of card {target.ref} could not be read: {exc.message}") from None
+        reached = entered = ""
+    if not reached:
+        if column not in target.states:
+            _observed(state, f"{target.ref} is {column}", now)
+            return None
+        reached, entered = column, _entered_at(runtime, target.ref, column)
+    summary = f"{target.ref} reached {reached}"
+    if column != reached:
+        summary += f" at {entered} and is now {column}"
     _observed(state, summary, now)
-    entered = _entered_at(runtime, target.ref, column)
     return _Candidate(
         TARGET_REACHED,
-        {"ref": target.ref, "state": column, "entered_at": entered},
+        {"ref": target.ref, "state": reached, "entered_at": entered},
         summary,
         "",
         happened_at=entered,
     )
+
+
+def _first_entry(runtime: Any, spec: WaitSpec) -> tuple[str, str]:
+    """The first of the target states the card entered after the wait was created, and when; or empty."""
+    created = parse_utc(spec.created_at, "created_at")
+    for event in runtime.audit.events(spec.target.ref, since=created):
+        moved = recorded_card_transition(event)
+        if moved is None or moved[1] not in spec.target.states:
+            continue
+        entered = str(event.get("occurred_at") or "")
+        try:
+            if parse_utc(entered, "occurred_at") >= created:
+                return moved[1], entered
+        except WaitSpecError:
+            continue
+    return "", ""
 
 
 def _entered_at(runtime: Any, reference: str, column: str) -> str:
@@ -471,13 +500,17 @@ def _deliver(
     reached = outcome == TARGET_REACHED
     closed = reached or outcome == CANCELLED
     record = render_outcome_record(ref, spec, state)
+    # Later ticks adopt the card under a fixed ID shared by all its claims.
+    claim_attempt = latest_claim_attempt(runtime.audit.events(ref), ref) or attempt_id
     runtime.writer.move(
         role="dispatcher",
         actor=runtime.owner,
         reference=ref,
         target=CardState.DONE if closed else CardState.BLOCKED,
         reason=record,
-        request_id=delivery_request_id(ref, TERMINAL_MOVE, wait_card.OBSERVER, str(result.get("key") or "")),
+        request_id=_attempt_request_id(
+            claim_attempt, f"wait-{TERMINAL_MOVE}", ref, str(result.get("key") or "")
+        ),
         **(
             {}
             if closed

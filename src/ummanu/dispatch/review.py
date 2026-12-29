@@ -143,7 +143,7 @@ def prompt_review_verdict(
             record.attempt_id or attempt_id,
             "review-verdict-prompt",
             ref,
-            f"{record.review_baseline}-{record.review_respawns}",
+            run_id,
         ),
     )
     return {
@@ -704,17 +704,14 @@ def reviewer_pending_liveness(
             runtime,
             payload,
             records,
-            ref,
+            task,
             record,
             launch_intent(record),
             REVIEW_ROLE,
             step,
             readiness=str(delivery.get("state") or ""),
             attempts=int(delivery.get("attempts") or 0),
-            reason=(
-                f"the reviewer's handoff stayed pending and {why}; it has been stopped and the "
-                "launch is made again"
-            ),
+            reason=f"the reviewer's handoff stayed pending and {why}",
         )
     if durable_view(record) != written:
         records[ref] = record
@@ -1021,21 +1018,25 @@ def _review_chain_switch(
     previous = record.review_head
     record.review_head = choice.head
     record.preferred_review_head = choice.preferred if choice.substituted else ""
-    runtime.writer.comment(
-        role="dispatcher",
-        actor=runtime.owner,
-        reference=ref,
-        body=(
-            f"Reviewer head: {choice.head} instead of {previous} ({choice.reason})."
-            + (same_family_review_note(runtime, record, choice.head) if choice.substituted else "")
-        ),
-        request_id=_attempt_request_id(
-            record.attempt_id or attempt_id,
-            "review-head-chain",
-            ref,
-            f"{choice.head}-{record.review_baseline}",
-        ),
+    previous_run = record.review_head_run.get("run_id") or "initial"
+    request_id = _attempt_request_id(
+        record.attempt_id or attempt_id,
+        "review-head-chain",
+        ref,
+        f"{previous_run}-{previous}-to-{choice.head}-{record.review_baseline}",
     )
+    # A replay can see another probe result. Keep the reason recorded before the launch.
+    if runtime.audit.committed_event(request_id) is None:
+        runtime.writer.comment(
+            role="dispatcher",
+            actor=runtime.owner,
+            reference=ref,
+            body=(
+                f"Reviewer head: {choice.head} instead of {previous} ({choice.reason})."
+                + (same_family_review_note(runtime, record, choice.head) if choice.substituted else "")
+            ),
+            request_id=request_id,
+        )
     return choice.readiness
 
 

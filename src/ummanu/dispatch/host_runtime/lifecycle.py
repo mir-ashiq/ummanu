@@ -172,17 +172,29 @@ class HeadLifecycleMixin:
         if self.commit_state is not None:
             self.commit_state()
 
+    def commit_gate_retarget(self, record: DispatcherRecord, repair: dict[str, Any]) -> None:
+        """Persist the pull request base repair under way; empty when it is complete."""
+        record.gate_retarget = dict(repair)
+        if self.commit_state is not None:
+            self.commit_state()
+
     def commit_release_merge_intent(self, record: DispatcherRecord, sha: str) -> None:
-        """Persist that the pull request merge of `sha` is about to be asked for, once more."""
+        """Persist that a release is about to ask the remote to land `sha`, once more."""
         asked = record.release_merge_intent
         attempts = int(asked["attempts"]) if asked.get("sha") == sha else 0
         record.release_merge_intent = {"sha": sha, "attempts": attempts + 1}
         if self.commit_state is not None:
             self.commit_state()
 
+    def commit_release_merge_accepted(self, record: DispatcherRecord) -> None:
+        """Persist when GitHub accepted the merge command: the wait for the merge starts, a new budget."""
+        record.release_merge_intent.update(accepted_at=time.time(), attempts=1)
+        if self.commit_state is not None:
+            self.commit_state()
+
     def published_shas(self, branch: str) -> set[str]:
         """The last object id each attempt published to `branch`, from the records the cleanup journal keeps."""
-        intents = CleanupJournal(self.data_dir).read()["intents"].values()
+        intents = CleanupJournal(self.data_dir).card_intents(branch.removeprefix("pipeline/")).values()
         kept = (GatePublishedRef.from_json(intent["record"].get("gate_published_ref")) for intent in intents)
         return {entry.sha for entry in kept if entry is not None and entry.branch == branch}
 

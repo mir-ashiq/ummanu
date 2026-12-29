@@ -13,7 +13,8 @@ from unittest import mock
 from tests.support.crash import kill_after
 from ummanu.automations.agents.curator import harvest
 from ummanu.automations.agents.retro import cli
-from ummanu.runtime.state import PRECHECK_SKIP, AgentState
+from ummanu.automations.runtime.run_findings import lock_refused
+from ummanu.runtime.state import PRECHECK_DEFERRED, PRECHECK_SKIP, AgentState
 
 
 def claude(text: str) -> str:
@@ -109,6 +110,21 @@ class RetroPendingTests(unittest.TestCase):
         self.assertEqual(self._run(cli.cmd_precheck, Retention())[0], PRECHECK_SKIP)
         self.assertEqual((self._runs()[-1]["event"], self._runs()[-1]["result"]), ("precheck", "no-change"))
 
+    def test_a_skipped_line_is_logged_once_by_the_harvest_that_settles_it(self) -> None:
+        for text in ("[1]\n" + claude("one"), "[1]\n"):
+            with self.subTest(text):
+                self.state = AgentState("retro", Path(tempfile.mkdtemp(dir=self.root)))
+                with mock.patch.object(cli, "STATE", self.state):
+                    self._session(text)
+                    for _ in range(2):
+                        self._run(cli.cmd_precheck, Retention())
+                    for _ in range(2):
+                        self.assertEqual(self._run(cli.cmd_harvest, True, Retention())[0], 0)
+                    logged = [run for run in self._runs() if run["event"] == "malformed-transcript"]
+                    self.assertEqual(
+                        [(run["path"], run["skipped_lines"]) for run in logged], [(str(self.transcript), 1)]
+                    )
+
     def test_an_advance_killed_before_the_pending_record_is_removed_is_completed_by_a_retry(self) -> None:
         self._session(claude("one"))
         self.assertEqual(self._run(cli.cmd_harvest, True, Retention())[0], 0)
@@ -133,6 +149,65 @@ class RetroPendingTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("nothing pending", err)
         self.assertEqual(self._run(cli.cmd_precheck, Retention())[0], PRECHECK_SKIP)
+
+    def test_a_precheck_reads_past_rows_without_text_to_the_turn_behind_them(self) -> None:
+        for memory in ([], [{"head": "claude", "path": str(self.root / "memory.md"), "cwd": "/project"}]):
+            with self.subTest(memory=bool(memory)):
+                (self.root / "memory.md").write_text("a personal note\n", encoding="utf-8")
+                self.state = AgentState("retro", Path(tempfile.mkdtemp(dir=self.root)))
+                with (
+                    mock.patch.object(cli, "STATE", self.state),
+                    mock.patch.object(cli.discover, "all_memory_files", return_value=memory),
+                    mock.patch.dict("os.environ", {"UMMANU_CURATOR_MAX_ROWS_PER_SOURCE": "2"}),
+                ):
+                    self._session(claude_tool() * 5)
+                    self.assertEqual(self._run(cli.cmd_precheck, Retention())[0], PRECHECK_SKIP)
+                    self.assertEqual(
+                        {path: mark["offset"] for path, mark in self.state.load_watermark().items()},
+                        {str(self.transcript): len(claude_tool()) * 5},
+                    )
+                    self._session(claude_tool() * 10 + claude("real"))
+                    self.assertEqual(self._run(cli.cmd_precheck, Retention())[0], 0)
+                    self.assertFalse(self.state.pending_file.exists())
+                    code, out, _ = self._run(cli.cmd_harvest, True, Retention())
+                    self.assertEqual(code, 0)
+                    batch = json.loads(out)["batch"]
+                    self.assertEqual([t["text"] for s in batch["sessions"] for t in s["turns"]], ["real"])
+                    self.assertEqual(len(batch["memory"]), len(memory))
+
+    def test_a_precheck_beside_a_live_run_is_deferred(self) -> None:
+        self._session(claude("one"))
+        with AgentState("retro", self.state.dir).lock():
+            for _ in range(3):
+                self.assertEqual(self._run(cli.cmd_precheck, Retention())[0], PRECHECK_DEFERRED)
+        self.assertIsNotNone(lock_refused("retro", self._runs()))
+
+    def test_a_pending_record_of_memory_files_alone_is_work(self) -> None:
+        note = self.root / "memory.md"
+        note.write_text("a personal note\n", encoding="utf-8")
+        entry = {"head": "claude", "path": str(note), "cwd": "/project"}
+        with mock.patch.object(cli.discover, "all_memory_files", return_value=[entry]):
+            self.assertEqual(self._run(cli.cmd_harvest, True, Retention())[0], 0)
+            self.assertTrue(self.state.pending_file.exists())
+            self.assertEqual(self._run(cli.cmd_precheck, Retention())[0], 0)
+            self.assertEqual(self._run(cli.cmd_advance)[0], 0)
+            self.assertEqual(self._run(cli.cmd_precheck, Retention())[0], PRECHECK_SKIP)
+
+    def test_a_precheck_beside_a_transcript_that_keeps_growing_ends(self) -> None:
+        self._session(claude_tool())
+        real = harvest.harvest
+
+        def grow(*args):
+            with self.transcript.open("a", encoding="utf-8") as handle:
+                handle.write(claude_tool())
+            return real(*args)
+
+        with (
+            mock.patch.object(cli.harvest, "harvest", side_effect=grow) as scans,
+            mock.patch.object(cli, "PRECHECK_SCANS", 5),
+        ):
+            self.assertEqual(self._run(cli.cmd_precheck, Retention())[0], PRECHECK_SKIP)
+        self.assertEqual(scans.call_count, 5)
 
     def _legacy(self) -> bytes:
         # The live file's shape: a flat {path: {offset, mtime, size}} map with no version.

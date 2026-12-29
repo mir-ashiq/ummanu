@@ -112,6 +112,13 @@ class WorkspaceEnvironmentMixin:
                 f"resume workspace is on branch {branch or '(detached)'}, expected {expected_branch}",
                 bring_up_cause=CAUSE_WORKSPACE_CONTRACT,
             )
+        git_dir = self._run(
+            ["git", "-C", workspace, "rev-parse", "--absolute-git-dir"], "resume workspace Git directory"
+        ).stdout.strip()
+        if any((Path(git_dir) / name).is_dir() for name in ("rebase-merge", "rebase-apply")):
+            raise HostError(
+                "resume workspace has a rebase in progress", bring_up_cause=CAUSE_WORKSPACE_CONTRACT
+            )
         repo = Path(str(self.catalog.binding(task["project"])["repo"])).expanduser()
         if not repo.is_dir():
             raise HostError("resume project repo is unavailable")
@@ -134,6 +141,14 @@ class WorkspaceEnvironmentMixin:
         smoke = adapter.get("smoke", {}).get("command")
         if smoke:
             self._run_adapter_shell(str(smoke), Path(workspace), "smoke command")
+        try:
+            write_text_atomic(self._workspace_setup_ready_file(workspace), "ready\n")
+        except RuntimeError as exc:
+            raise HostError(f"workspace setup readiness could not be written: {exc}") from None
+
+    @staticmethod
+    def _workspace_setup_ready_file(workspace: str | Path) -> Path:
+        return Path(workspace) / WORKSPACE_NAMESPACE / "setup-ready"
 
     @staticmethod
     def _workspace_environment(workspace: str | Path) -> Path:
@@ -214,6 +229,10 @@ class WorkspaceEnvironmentMixin:
             self._install_workspace_pycache_prefix(root, environment, required=False)
             self._install_workspace_test_guards(root, project=project)
             return
+        try:
+            self._workspace_setup_ready_file(workspace).unlink(missing_ok=True)
+        except OSError as exc:
+            raise HostError(f"workspace setup readiness could not be cleared: {exc}") from None
         self._run(
             [self.production_runtime.interpreter, "-m", "venv", str(environment)],
             "workspace Python environment",

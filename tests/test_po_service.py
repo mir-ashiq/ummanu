@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
+import functools
 import getpass
 import inspect
 import json
@@ -458,6 +459,21 @@ class CommentDeliveryTests(ServiceFixture):
 
 
 class QueueOrderTests(ServiceFixture):
+    def test_a_nul_is_refused_before_queueing_and_the_corrected_message_runs(self) -> None:
+        service = self.service()
+        session = self.session(service)
+        request = {"op": "submit", "session_id": session, "request_id": "m-1"}
+
+        refused = service.handle({**request, "text": "before\x00after"})
+        self.assertFalse(refused["ok"], refused)
+        self.assertEqual(refused["error"]["code"], "validation")
+        self.assertTrue(refused["error"]["nothing_written"])
+        self.assertEqual(self.queued(), [])
+
+        sent = service.handle({**request, "text": "corrected"})
+        self.assertEqual(sent["result"]["seq"], 1)
+        self.assertEqual(self.settled(session, 1).state, po_store.COMPLETED)
+
     def test_two_inputs_for_one_session_run_one_after_the_other_never_together(self) -> None:
         service = self.service()
         session_id = self.session(service)
@@ -1476,14 +1492,17 @@ class PoUpgradeFixture(ServiceFixture):
         (self.product / "src/ummanu/app.py").write_text("VERSION = 'B'\n", encoding="utf-8")
         self.commit("B")
 
-    def bind(self, identity: UnitProcessIdentity) -> str:
+    def bind(self, identity: UnitProcessIdentity, unit_text: bytes | None = b"[Service]\n") -> str:
         """What the PO service process `identity` writes when it starts on the checkout as it is now."""
         with (
             mock.patch.object(upgrade_services.os, "getpid", return_value=identity.pid),
             mock.patch.object(upgrade_services, "_process_start_ticks", return_value=identity.start_ticks),
         ):
             return upgrade_services.write_po_process_receipt(
-                self.data, self.product, environ={"INVOCATION_ID": identity.invocation_id}
+                self.data,
+                self.product,
+                environ={"INVOCATION_ID": identity.invocation_id},
+                unit_text=unit_text,
             )
 
     def receipt(self) -> Path:
@@ -1643,6 +1662,44 @@ class ProcessReceiptTests(PoUpgradeFixture):
             result.detail,
         )
         self.assertFalse(po_client.restart_marker_path(self.data).exists())
+
+    def test_a_unit_an_interrupted_upgrade_rewrote_is_a_restart_reason(self) -> None:
+        units = self.units()
+        self.bind(units.identities[PO_UNIT])
+        units.files[PO_UNIT] = b"[Service]\nEnvironment=X=1\n"
+
+        result = upgrade_services.step_po(self.context(units, code_changed=False))
+
+        self.assertEqual(result.status, "changed", result.detail)
+        self.assertIn("the PO process receipt is stale: unit sha256", result.detail)
+
+        # The process that came up on the new file settles it.
+        self.bind(units.identities[PO_UNIT], units.files[PO_UNIT])
+        again = upgrade_services.step_po(self.context(units, code_changed=False))
+        self.assertEqual(again.status, "unchanged", again.detail)
+
+    def test_a_service_that_cannot_read_its_unit_file_is_not_restarted_for_it(self) -> None:
+        units = self.units()
+        self.bind(units.identities[PO_UNIT], None)
+
+        result = upgrade_services.step_po(self.context(units, code_changed=False))
+
+        self.assertEqual(result.status, "unchanged", result.detail)
+
+    def test_the_service_finds_its_unit_file_by_its_cgroup(self) -> None:
+        (self.root / PO_UNIT).write_bytes(b"[Service]\nType=simple\n")
+        installer = functools.partial(upgrade_services.SystemdUnitInstaller, self.root)
+        for cgroup, found in (
+            (f"0::/system.slice/{PO_UNIT}\n", b"[Service]\nType=simple\n"),
+            ("0::/system.slice/another.service\n", None),
+            ("0::/user.slice/user-1000.slice/session-1.scope\n", None),
+        ):
+            with (
+                self.subTest(cgroup),
+                mock.patch.object(upgrade_services, "SystemdUnitInstaller", installer),
+                mock.patch.object(Path, "read_text", return_value=cgroup),
+            ):
+                self.assertEqual(upgrade_services.own_unit_file(), found)
 
     def test_a_receipt_of_another_process_generation_is_a_restart_reason(self) -> None:
         units = self.units()
@@ -2093,6 +2150,47 @@ class SprintSessionTests(ServiceFixture):
         self.assertEqual(document["context_budget"]["measured_bytes"], conversation_bytes(service.store.feed(new)))
         self.assertEqual(layer.po_overview()["sessions"][-1]["first_message_metadata"], seed.metadata)
         self.assertEqual(service.sprint_session(sprint_ref="sprint:1", request_id="later")["session_id"], new)
+
+    def test_a_sprint_with_many_long_comments_keeps_one_session_and_says_what_it_left_out(self):
+        from ummanu.board.production_rights import card_facts
+        from ummanu.po.context_budget import DEFAULT_CONTEXT_BUDGET_BYTES
+        service, sprints, session = self.budget_resolver(threshold=DEFAULT_CONTEXT_BUDGET_BYTES)
+        sprints.records["sprint:1"] = replace(sprints.records["sprint:1"], comments=tuple(
+            {"created_at": "2026-10-05T00:00:00Z", "body": f"<{number}>" + "ж" * 1600} for number in range(1, 121)))
+        notes = []
+        for number in (1, 2, 3):
+            resolved = service.sprint_session(sprint_ref="sprint:1", request_id=f"resolve-{number}")
+            self.assertEqual((resolved["session_id"], resolved["created"]), (session, False))
+            facts = card_facts(card_ref=f"ummanu-{number}", kind="decision", touches_production=None, sprint_ref="sprint:1")
+            facts.update(display_summary="Next cut", deliver_sprint_comments=True)
+            with mock.patch.object(service, "pump"):
+                service.submit(session_id=session, text="Next cut", request_id=f"card-{number}", source="dispatcher", card=facts)
+            queued = service.queue.find(f"card-{number}")
+            self.assertEqual(queued.metadata["comment_position"], 120)
+            notes.append(queued.note)
+            service.pump()
+            self.settled(session, number)
+        first = notes[0]
+        self.assertLess(len(first.encode("utf-8")), 66560)  # 64 KiB of comments and the note's own lines
+        shown = [number for number in range(1, 121) if f"<{number}>" in first]
+        self.assertEqual(shown, list(range(121 - len(shown), 121)))
+        self.assertGreater(len(shown), 10)
+        self.assertIn(f"{120 - len(shown)} older new comments left out", first)
+        self.assertIn(f"`comments[0:{120 - len(shown)}]`", first)
+        self.assertIn("sprint show --ref sprint:1", first)
+        self.assertIn("(none)", notes[1])
+
+    def test_a_small_budget_lowers_the_comment_limit_and_the_newest_comment_always_comes(self):
+        from ummanu.po.input_context import comments_limit_bytes, comments_note
+        comments = [{"created_at": "2026-10-05T00:00:00Z", "body": f"<{number}>" + "x" * 1000} for number in range(1, 9)]
+        self.assertEqual(comments_limit_bytes(16384), 4096)
+        note = comments_note("sprint:1", comments, 2, 4096)
+        self.assertEqual([n for n in range(1, 9) if f"<{n}>" in note], [6, 7, 8])
+        self.assertIn("3 older new comments left out, 3 to 5", note)
+        self.assertIn("`comments[2:5]`", note)
+        self.assertIn("### Comment 6:", note)
+        note = comments_note("sprint:1", comments, 0, 1)
+        self.assertEqual([n for n in range(1, 9) if f"<{n}>" in note], [8])
 
     def test_restart_at_each_rollover_write_boundary_converges_with_another_caller(self):
         from ummanu.po.context_budget import rollover_request_id
@@ -2733,6 +2831,29 @@ class ProviderFallbackTests(ServiceFixture):
         self.assertGreaterEqual(health["until"], codex_quota_wall(before).timestamp())
         self.assertLessEqual(health["until"], codex_quota_wall(after).timestamp())
         self.assertEqual([call["cli"] for call in self.calls()], ["codex", "codex", "claude"])
+
+    def test_fallback_keeps_recent_messages_and_marks_a_shortened_last_answer(self) -> None:
+        service = self.service(models=MODELS)
+        session_id = self.session(service, "codex", "gpt-5.6-sol")
+        answer = "Verdict: " + "界🛰" * 3700
+        for question, reply in (("Which branch?", "Blue."), ("Review?", answer)):
+            turn, _ = service.store.claim_turn(session_id, question, lambda seq: "/unused")
+            service.store.complete_turn(session_id, turn.seq, reply)
+        Path(str(self.log) + ".quota-codex").touch()
+
+        service.submit(session_id=session_id, text="What next?", request_id="follow-up")
+        self.assertEqual(self.settled(session_id, 3).state, po_store.COMPLETED)
+
+        retry = self.calls()[-1]
+        self.assertEqual(retry["cli"], "claude")
+        context = retry["prompt"].partition("--- session history ---\n")[2]
+        history, _, current = context.partition("\n--- end of history ---")
+        self.assertLessEqual(len(history.encode("utf-8")), po_runner.FALLBACK_CONTEXT_BYTES)
+        prefix = "[owner 1] Which branch?\n\n[agent 1] Blue.\n\n[owner 2] Review?\n\n[agent 2] "
+        self.assertTrue(history.startswith(prefix + "Verdict: 界🛰"))
+        self.assertTrue(history.endswith("[message truncated]"))
+        self.assertTrue(answer.startswith(history.removeprefix(prefix).removesuffix("\n[message truncated]")))
+        self.assertEqual(current.strip(), "What next?")
 
     def test_the_fake_codex_reset_stays_ahead_of_any_day_it_refuses_on(self) -> None:
         # ummanu-159: a fixed "Oct 9th, 2026 9:11 PM" was less than a day ahead after Oct 8 21:11

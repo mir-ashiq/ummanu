@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import subprocess
@@ -91,7 +92,7 @@ from ummanu.dispatch.tui import (
 from ummanu.dispatch.types import HostError, LegacyDispatcherRecord
 from ummanu.dispatch.watchdog import initial_output_stall_seconds
 from ummanu.dispatch.worker_lifecycle import head_run_binding
-from ummanu.head_health import HeadReadiness
+from ummanu.head_health import PROVIDER_FAILURE_BACKOFF_SECONDS, HeadReadiness
 from ummanu.head_registry import canonical_heads
 from ummanu.infra import git_worktree
 from ummanu.observer_root import observer_root_repo
@@ -108,7 +109,7 @@ from ummanu.runtime.head import (
     operations as head_ops,
 )
 from ummanu.runtime.head.identity import current_boot_id
-from ummanu.runtime.head.local_pty import journal as head_journal
+from ummanu.runtime.head.local_pty import journal as head_journal, protocol
 from ummanu.runtime.provider_errors import KIND_QUOTA, ProviderError
 from ummanu.runtime.role_env import (
     OBSERVER_GENERATION_ENV,
@@ -432,6 +433,36 @@ class ObserverLifecycleTests(TwoOpenSprintAdmission, unittest.TestCase):
         self.runtime.production_state.save(payload)
         return Path(str(record.head_run["fanout_policy"]["provider_progress_source"]["root"]))
 
+    def launch_observers_with_a_provider_source(self) -> None:
+        """From here on every launched observer names the provider source its preflight attested."""
+
+        def preflight(head, *, role, workspace, task_ref, pid_file, run_id):
+            spec = HeadSpec.from_profile(head, self.catalog.head_profile(head))
+            run = HeadRun(
+                run_id=run_id, spec=spec, workspace=workspace, task_ref=task_ref, role=role, pid_file=pid_file
+            )
+            policy = accepted_transport_run(
+                head, role=role, workspace=workspace, task_ref=task_ref, pid_file=pid_file, run_id=run_id
+            ).fanout_policy
+            source = {
+                "version": 1,
+                "kind": "codex_session_event_jsonl",
+                "state": "unbound",
+                "root": str(self.data_dir / "codex-sessions"),
+                "baseline": [],
+                **codex_preflight.codex_provider_source_descriptor(run),
+            }
+            return run.with_fanout_policy(
+                {**policy, "provider_source_required": True, "provider_source": source}
+            )
+
+        def attested(*args, _prepare=self.host.prepare_observer, **kwargs):
+            # The run the preflight attested stands, as with the real host.
+            return {name: value for name, value in _prepare(*args, **kwargs).items() if name != "head_run"}
+
+        self.host.preflight_codex_run = preflight  # type: ignore[attr-defined]
+        self.host.prepare_observer = attested  # type: ignore[method-assign]
+
     @staticmethod
     def observer_progress(record: ObserverRecord, cursor: str) -> dict[str, str]:
         run_id, fingerprint = head_run_binding(record.head_run)
@@ -722,6 +753,60 @@ class ObserverLifecycleTests(TwoOpenSprintAdmission, unittest.TestCase):
         self.assertNotIn("stop_observer_if_quiescent", self.host.calls)
         self.assertEqual(self.observers()["sprint:1"].launches, 2)
 
+    def test_launch_failures_do_not_spend_the_replacement_wake_budget(self) -> None:
+        self.open_sprint()
+        self.board.save_metadata(12, sprint_ref="sprint:1")
+        self.runtime.production_tick()
+        self.writer.comment(
+            role="dispatcher",
+            actor="dispatcher",
+            reference="ummanu-510",
+            body="card changed",
+            request_id="replacement-retry-event",
+        )
+        self.host.observer_status_result = {"last_activity": time.time(), "idle": True}
+        limit = observer_wake_max_attempts()
+        with mock.patch.object(self.host, "nudge_observer", side_effect=HostError("wake refused")):
+            # Reach the last replacement, with one refused wake left on the current head.
+            for _ in range(2 * limit - 1):
+                self.runtime.production_tick()
+                self.expire_wake_retry()
+                self.age_delivery(observer_ack_deadline_seconds() + 1, deadline=True)
+            self.host.fail_observer_reason = "terminal unavailable"
+            for _ in range(limit):
+                self.runtime.production_tick()
+                self.expire_launch_retry()
+                self.expire_wake_retry()
+            self.host.fail_observer_reason = ""
+            launched = self.runtime.production_tick()
+            self.age_delivery(observer_ack_deadline_seconds() + 1, deadline=True)
+            retry = self.runtime.production_tick()
+
+        delivery = self.observers()["sprint:1"].delivery
+        self.assertEqual(delivery.launch_delivery_failures, limit)
+        self.assertEqual(delivery.replacements, 2)
+        for result in (launched, retry):
+            reasons = [row["observer_reason"] for row in self.actions(result, "observer-fence")]
+            self.assertNotIn("observer_unreachable", reasons)
+        self.assertEqual([row["action"] for row in self.actions(retry)], ["observer-wake-deferred"])
+
+    def test_observer_policy_refusal_blocks_the_next_launch(self) -> None:
+        self.open_sprint()
+        with mock.patch.object(
+            self.host, "preflight_codex_run", create=True, side_effect=HostError("policy refused")
+        ) as preflight:
+            first = self.runtime.production_tick()
+            self.expire_launch_retry()
+            again = self.runtime.production_tick()
+
+        for result in (first, again):
+            [action] = self.actions(result)
+            self.assertEqual(action["action"], "codex-fanout-policy-blocked")
+            self.assertIn("policy refused", action["reason"])
+        roles = [call.kwargs["role"] for call in preflight.call_args_list]
+        self.assertEqual(roles.count("observer"), 1)
+        self.assertEqual(self.host.observers, [])
+
     def test_a_batch_no_head_takes_stops_replacing_after_two_heads_and_stays_fenced(self) -> None:
         self.open_sprint()
         self.board.save_metadata(12, sprint_ref="sprint:1")
@@ -807,6 +892,173 @@ class ObserverLifecycleTests(TwoOpenSprintAdmission, unittest.TestCase):
         self.assertNotIn("stop_observer_if_quiescent", self.host.calls)
         self.assertEqual(self.observers()["sprint:1"].launches, 2)
 
+    def _stall_every_observer(self) -> None:
+        """An open batch over heads that all stay busy while their provider cursor stands still."""
+        self.open_sprint()
+        self.board.save_metadata(12, sprint_ref="sprint:1")
+        self.runtime.production_tick()
+        self.install_observer_provider_source()
+        self.launch_observers_with_a_provider_source()
+        self.host.observer_provider_progress = lambda record: self.observer_progress(  # type: ignore[method-assign]
+            record, "cursor:stalled"
+        )
+        self.host.observer_status_result = {"last_activity": time.time(), "idle": False}
+        self.writer.comment(
+            role="dispatcher",
+            actor="dispatcher",
+            reference="ummanu-510",
+            body="card changed",
+            request_id="every-head-stalls-event",
+        )
+
+    def test_a_batch_every_head_stalls_on_stops_replacing_after_two_heads_and_stays_fenced(self) -> None:
+        self._stall_every_observer()
+        actions: list[str] = []
+        for _ in range(60):
+            actions.extend(row["action"] for row in self.actions(self.runtime.production_tick()))
+            self.expire_wake_retry()
+
+        self.assertEqual(actions.count("observer-relaunched"), 2)
+        self.assertEqual(self.host.calls.count("stop_observer"), 2)
+        self.assertEqual(self.observers()["sprint:1"].launches, 3)
+        self.assertEqual(actions[-1], "observer-unreachable")
+        # The held head is looked at again on the wake backoff, not on every tick.
+        self.runtime.production_tick()
+        held = self.runtime.production_tick()
+        self.assertEqual([row["action"] for row in self.actions(held)], ["observer-wake-deferred"])
+        [fence] = self.actions(held, "observer-fence")
+        self.assertEqual(fence["observer_reason"], "observer_unreachable")
+
+        # The last head was only slow: its resume acknowledges the batch and releases the sprint.
+        self.acknowledge_delivery(
+            {
+                "selected_step": "read board",
+                "selected_why": "card changed",
+                "rejected_alternatives": "wait",
+                "current_task": "ummanu-510",
+                "dod_state": "open",
+                "next_safe_step": "resume",
+            },
+            request_id="slow-observer-ack",
+        )
+        self.runtime.production_tick()
+        released = self.runtime.production_tick()
+        self.assertEqual(self.observers()["sprint:1"].delivery.replacements, 0)
+        self.assertEqual(
+            [row["action"] for row in self.actions(released, "observer-fence")], ["observer-fence-cleared"]
+        )
+
+    def test_a_stalled_head_that_could_not_be_stopped_is_counted_once(self) -> None:
+        self._stall_every_observer()
+        with mock.patch.object(self.host, "stop_observer", side_effect=HostError("terminal is busy")):
+            for _ in range(12):
+                refused = self.runtime.production_tick()
+        self.assertEqual([row["action"] for row in self.actions(refused)], ["observer-launch-deferred"])
+        record = self.observers()["sprint:1"]
+        self.assertEqual((record.launches, record.delivery.replacements), (1, 1))
+
+        replaced = self.runtime.production_tick()
+        self.assertEqual([row["action"] for row in self.actions(replaced)], ["observer-relaunched"])
+        self.assertEqual(self.observers()["sprint:1"].delivery.replacements, 1)
+
+    def test_a_stop_that_kills_the_stalled_head_but_fails_its_cleanup_still_spends_the_limit(self) -> None:
+        self._stall_every_observer()
+        stop, stopped = self.host.stop_observer, set()
+
+        def kill_then_fail_once(record):
+            if record.head_run["run_id"] not in stopped:
+                stopped.add(record.head_run["run_id"])
+                self.kill_observer()
+                raise HostError("observer cleanup pending")
+            return stop(record)
+
+        with mock.patch.object(self.host, "stop_observer", side_effect=kill_then_fail_once):
+            for _ in range(40):
+                self.runtime.production_tick()
+                self.expire_wake_retry()
+                self.expire_launch_retry()
+
+        record = self.observers()["sprint:1"]
+        self.assertEqual((record.launches, record.delivery.replacements), (3, 2))
+        self.assertEqual(record.state, "unreachable")
+
+    def test_a_held_head_that_makes_progress_again_releases_its_sprint_and_is_held_once_more(self) -> None:
+        self._stall_every_observer()
+        for _ in range(14):
+            self.runtime.production_tick()
+        [fence] = self.actions(self.runtime.production_tick(), "observer-fence")
+        self.assertEqual(fence["observer_reason"], "observer_unreachable")
+        self.assertEqual(self.observers()["sprint:1"].delivery.wake_failures, 0)
+
+        stalled = self.host.observer_provider_progress
+        self.host.observer_provider_progress = lambda record: self.observer_progress(  # type: ignore[method-assign]
+            record, "cursor:moved"
+        )
+        self.runtime.production_tick()
+        released = self.runtime.production_tick()
+        self.assertEqual(
+            [row["action"] for row in self.actions(released, "observer-fence")], ["observer-fence-cleared"]
+        )
+        self.host.observer_provider_progress = stalled  # type: ignore[method-assign]
+        for _ in range(8):
+            self.expire_wake_retry()
+            self.runtime.production_tick()
+        record = self.observers()["sprint:1"]
+        self.assertEqual((record.launches, record.state), (3, "unreachable"))
+
+    def test_a_head_that_stalls_again_before_any_replacement_came_up_is_counted_once(self) -> None:
+        self._stall_every_observer()
+        cursors = itertools.count()
+        with mock.patch.object(self.host, "stop_observer", side_effect=HostError("terminal is busy")):
+            for _ in range(3):
+                for _ in range(6):
+                    self.runtime.production_tick()
+                    self.expire_wake_retry()
+                moved = f"cursor:{next(cursors)}"
+                self.host.observer_provider_progress = lambda record, moved=moved: self.observer_progress(  # type: ignore[method-assign]
+                    record, moved
+                )
+        record = self.observers()["sprint:1"]
+        self.assertEqual((record.launches, record.delivery.replacements), (1, 1))
+
+    def test_a_head_held_for_refused_wakes_is_not_released_by_progress(self) -> None:
+        self._stall_every_observer()
+        self.host.observer_status_result = {"last_activity": time.time(), "idle": True}
+        with mock.patch.object(self.host, "nudge_observer", side_effect=HostError("wake refused")):
+            for _ in range(20):
+                self.runtime.production_tick()
+                self.expire_wake_retry()
+                self.age_delivery(observer_ack_deadline_seconds() + 1, deadline=True)
+            self.host.observer_provider_progress = lambda record: self.observer_progress(  # type: ignore[method-assign]
+                record, "cursor:moved"
+            )
+            self.runtime.production_tick()
+            held = self.runtime.production_tick()
+        self.assertEqual([row["action"] for row in self.actions(held, "observer-fence")], ["observer-fenced"])
+
+    def test_a_resume_is_read_while_a_batch_given_before_waits_for_a_busy_head(self) -> None:
+        self._stall_every_observer()
+        for _ in range(14):
+            self.runtime.production_tick()
+        payload = self.runtime.production_state.load()
+        observers = load_observers(payload)
+        observers["sprint:1"].delivery.stage = DeliveryStage.WAITING_FOR_IDLE
+        put_observers(payload, observers)
+        self.runtime.production_state.save(payload)
+        self.acknowledge_delivery(
+            {
+                "selected_step": "read board",
+                "selected_why": "card changed",
+                "rejected_alternatives": "wait",
+                "current_task": "ummanu-510",
+                "dod_state": "open",
+                "next_safe_step": "resume",
+            },
+            request_id="ack-while-waiting",
+        )
+        self.runtime.production_tick()
+        self.assertEqual(self.observers()["sprint:1"].delivery.stage, DeliveryStage.IDLE)
+
     def test_a_refused_observer_is_replaced_on_its_fallback_with_the_launched_profiles_binding(self) -> None:
         """ummanu-108: the declared observer's provider refuses it while a batch is pending.
 
@@ -867,6 +1119,59 @@ class ObserverLifecycleTests(TwoOpenSprintAdmission, unittest.TestCase):
         after = self.runtime.production_tick()
         self.assertNotIn("observer-stopped", [row["action"] for row in self.actions(after)])
         self.assertEqual(self.observers()["sprint:1"].fallback_head, "claude-opus")
+
+    def test_a_refusal_no_head_can_replace_lets_the_provider_come_back_after_its_reset(self) -> None:
+        self.open_sprint()
+        self.board.save_metadata(12, sprint_ref="sprint:1")
+        self.runtime.production_tick()
+        first_run = str(self.observers()["sprint:1"].head_run.get("run_id") or "")
+        start = time.time()
+        refused = ProviderError(KIND_QUOTA, None, "You've hit your usage limit", reset_at=start + 3600, at=start)
+        self.host.observer_provider_failure = lambda record: (  # type: ignore[attr-defined]
+            {
+                "state": "failed",
+                "run_id": first_run,
+                "head": record.head,
+                "resource": "openai-sub",
+                "error": refused.to_json(),
+            }
+            if record.head_run.get("run_id") == first_run
+            else {"state": "none"}
+        )
+
+        self._assert_refused_until(start, 3600, status="exhausted")
+
+    def test_a_login_screen_no_head_can_replace_lets_the_provider_come_back_after_the_hold(self) -> None:
+        self.open_sprint()
+        self.board.save_metadata(12, sprint_ref="sprint:1")
+        self.runtime.production_tick()
+        root = self.data_dir / "heads"
+        hold_on_login_screen(self, root, str(self.observers()["sprint:1"].head_run.get("run_id") or ""))
+        self.host.observer_provider_failure = lambda record: (  # type: ignore[attr-defined]
+            provider_failure_for_persisted_run(record.head_run, local_pty_root=root)
+        )
+
+        self._assert_refused_until(
+            time.time(), PROVIDER_FAILURE_BACKOFF_SECONDS, status="unauthenticated"
+        )
+
+    def _assert_refused_until(self, start: float, hold: int, *, status: str) -> None:
+        """The refused head stays with an unmoved expiry for `hold` seconds, then a ready probe replaces it."""
+        first_run = self.observers()["sprint:1"].head_run.get("run_id")
+        for elapsed in (0, hold // 3, hold - 60):
+            with mock.patch("time.time", return_value=start + elapsed):
+                held = self.runtime.production_tick()
+                readiness = self.runtime.head_health.check("codex-observer")
+            self.assertEqual([row["action"] for row in self.actions(held)], ["observer-launch-deferred"])
+            self.assertEqual((readiness.status, readiness.until), (status, start + hold))
+
+        with mock.patch("time.time", return_value=start + hold + 1):
+            back = self.runtime.production_tick()
+            readiness = self.runtime.head_health.check("codex-observer")
+
+        self.assertEqual(readiness.status, "ready")
+        self.assertEqual([row["action"] for row in self.actions(back)], ["observer-relaunched"])
+        self.assertNotEqual(self.observers()["sprint:1"].head_run.get("run_id"), first_run)
 
     def test_an_observer_held_on_its_login_screen_from_launch_is_replaced_on_the_other_family(self) -> None:
         """The launch carried no batch and the head never took a turn: nothing is pending to wake it.
@@ -4442,6 +4747,87 @@ class ObserverLifecycleTests(TwoOpenSprintAdmission, unittest.TestCase):
         self.assertEqual([action["action"] for action in self.actions(live)], ["observer-live"])
         self.assertEqual(self.host.observers, ["sprint:1"])
 
+    def launch_cut_after(self, *submitted: tuple[str, int]) -> str:
+        """The run of one launch whose tick died with the head up and these inputs on its terminal."""
+        self.open_sprint()
+        bring_up = self.host.prepare_observer
+
+        def preflight(head, *, run_id, **identity):
+            return HeadRun(run_id=run_id, spec=HeadSpec(profile_id=head, adapter="codex"), **identity)
+
+        self.host.preflight_codex_run = preflight  # type: ignore[attr-defined]
+
+        def cut(*args, **kwargs):
+            bring_up(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(self.host, "prepare_observer", cut), self.assertRaises(KeyboardInterrupt):
+            self.runtime.production_tick()
+        intent = self.observers()["sprint:1"]
+        self.assertEqual((intent.state, self.host.observers), ("launching", ["sprint:1"]))
+        run_id = str(intent.head_run["run_id"])
+        journal = protocol.run_dir_for(self.host._local_pty_root(), run_id) / protocol.JOURNAL_NAME
+        journal.parent.mkdir(parents=True)
+        with head_journal.JournalWriter(journal, run_id) as writer:
+            writer.append(head_journal.RUN_STARTED, head_pid=os.getpid())
+            for subject, size in submitted:
+                writer.append(head_journal.INPUT_ACCEPTED, subject=subject, bytes=size, complete=True)
+        return run_id
+
+    def assert_replaced_once(self, run_id: str) -> None:
+        result = self.runtime.production_tick()
+
+        self.assertEqual([row["action"] for row in self.actions(result)], ["observer-launched"])
+        self.assertEqual(self.host.stopped_observers, ["observer:sprint:1"])
+        record = self.observers()["sprint:1"]
+        self.assertNotEqual(record.head_run["run_id"], run_id)
+        self.assertEqual((record.state, record.launches, record.abandoned_handle), ("running", 1, False))
+        kinds = [event["kind"] for event in self.audit.events("sprint:1")]
+        self.assertEqual(kinds.count(EVENT_LAUNCHED), 1)
+
+        self.runtime.production_tick()
+
+        self.assertEqual(self.host.observers, ["sprint:1", "sprint:1"])
+
+    def test_a_live_head_that_was_never_given_its_prompt_is_replaced_not_adopted(self) -> None:
+        self.assert_replaced_once(self.launch_cut_after())
+
+    def test_a_live_head_whose_prompt_was_typed_and_not_submitted_is_replaced(self) -> None:
+        self.assert_replaced_once(self.launch_cut_after(("observer-launch", 40)))
+
+    def test_an_unreadable_cursor_only_delays_the_replacement_of_an_unprompted_head(self) -> None:
+        self.launch_cut_after()
+        payload = self.runtime.production_state.load()
+        record = load_observers(payload)["sprint:1"]
+        record.launches, record.pending_launch = 1, 2
+        record.delivery.acknowledged_through = "evt_unplaceable"
+        put_observers(payload, {"sprint:1": record})
+        self.runtime.production_state.save(payload)
+
+        held = self.runtime.production_tick()
+
+        self.assertEqual([row["action"] for row in self.actions(held)], ["observer-cursor-unavailable"])
+        payload = self.runtime.production_state.load()
+        record = load_observers(payload)["sprint:1"]
+        record.delivery.acknowledged_through = ""
+        put_observers(payload, {"sprint:1": record})
+        self.runtime.production_state.save(payload)
+
+        result = self.runtime.production_tick()
+
+        self.assertEqual([row["action"] for row in self.actions(result)], ["observer-relaunched"])
+        self.assertEqual(self.host.stopped_observers, ["observer:sprint:1"])
+        self.assertEqual(self.host.observers, ["sprint:1", "sprint:1"])
+
+    def test_a_live_head_that_submitted_its_prompt_is_adopted(self) -> None:
+        self.launch_cut_after(("observer-launch", 40), ("observer-launch:submit", 1))
+
+        result = self.runtime.production_tick()
+
+        self.assertEqual([row["action"] for row in self.actions(result)], ["observer-adopted"])
+        self.assertEqual(self.host.stopped_observers, [])
+        self.assertEqual(self.host.observers, ["sprint:1"])
+
     def test_a_live_foreign_observer_heartbeat_is_fenced_without_a_stop_or_relaunch(self) -> None:
         self.open_sprint()
         with self.failing_state_save(after=1), self.assertRaises(OSError):
@@ -4789,6 +5175,55 @@ class ObserverLifecycleTests(TwoOpenSprintAdmission, unittest.TestCase):
         self.assertEqual(record.state, "running")
         self.assertEqual(record.launches, 2)
         self.assertEqual(record.paused_at, 0.0)
+
+    def _freeze_over_an_open_batch(self, stage: DeliveryStage) -> None:
+        """Freeze and resume over a batch left in `stage`; every head makes provider progress on every tick."""
+
+        cursors = itertools.count()
+        self.host.observer_provider_progress = lambda record: self.observer_progress(  # type: ignore[method-assign]
+            record, f"cursor:{next(cursors)}"
+        )
+        self.open_sprint()
+        self.board.save_metadata(12, sprint_ref="sprint:1")
+        self.runtime.production_tick()
+        self.install_observer_provider_source()
+        idle = stage == DeliveryStage.AWAITING_ACK
+        self.host.observer_status_result = {"last_activity": time.time(), "idle": idle}
+        self.writer.comment(
+            role="dispatcher",
+            actor="dispatcher",
+            reference="ummanu-510",
+            body="card changed",
+            request_id="open-batch-over-a-freeze-event",
+        )
+        self.runtime.production_tick()
+        left = self.observers()["sprint:1"].delivery
+        self.assertEqual(left.stage, stage)
+
+        self.runtime.pause_pipeline(mode="freeze", actor="operator", reason="host maintenance")
+        self.age_delivery(4 * 60 * 60, deadline=bool(left.deadline))
+        self.runtime.resume_pipeline(actor="operator")
+        self.launch_observers_with_a_provider_source()
+        self.host.observer_status_result = {"last_activity": time.time(), "idle": False}
+        resumed = self.runtime.production_tick()
+        self.assertEqual([row["action"] for row in self.actions(resumed)], ["observer-relaunched"])
+        for _ in range(6):
+            self.expire_wake_retry()
+            working = self.runtime.production_tick()
+
+        record = self.observers()["sprint:1"]
+        self.assertEqual(record.launches, 2)
+        self.assertEqual([row["action"] for row in self.actions(working)], ["observer-wake-progressing"])
+        self.assertEqual(record.wake_liveness.head_run_id, record.head_run["run_id"])
+        self.assertEqual(record.delivery.through_event, "evt_open-batch-over-a-freeze-event_semantic")
+        if left.delivery_id:
+            self.assertEqual(record.delivery.delivery_id, left.delivery_id)
+
+    def test_a_working_head_brought_up_after_a_freeze_over_a_sent_batch_is_not_replaced(self) -> None:
+        self._freeze_over_an_open_batch(DeliveryStage.AWAITING_ACK)
+
+    def test_a_working_head_brought_up_after_a_freeze_over_a_waiting_batch_is_not_replaced(self) -> None:
+        self._freeze_over_an_open_batch(DeliveryStage.WAITING_FOR_IDLE)
 
     def test_drain_leaves_a_live_observer_alone_and_launches_none(self) -> None:
         self.open_sprint()

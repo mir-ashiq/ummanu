@@ -44,6 +44,7 @@ def _reset_delivery_to_idle(
     delivery.deadline = 0.0
     delivery.attempts = 0
     delivery.replacements = 0
+    delivery.replaced_run_id = ""
     delivery.next_at = 0.0
     delivery.reason = ""
 
@@ -55,7 +56,9 @@ def _acknowledge_delivery_from_resume(delivery: ObserverDelivery, resumes: list[
     a resume naming it is proof of the turn whatever the dispatcher observed of the send.
     """
 
+    # A waiting batch may already be with the head, when only its repeat found the head busy.
     if delivery.stage not in {
+        DeliveryStage.WAITING_FOR_IDLE,
         DeliveryStage.DELIVERY_INTENT,
         DeliveryStage.AWAITING_ACK,
         DeliveryStage.RETRY_DEFERRED,
@@ -152,9 +155,9 @@ def _delivery_subject(method: str) -> str:
     """The name sprint evidence keeps a delivery under.
 
     A wake is a prompt sent into a head already up; a launch delivery is the prompt a replacement head is
-    brought up with.
+    brought up with. `progress` is no delivery: a held head was looked at and stood still.
     """
-    return "observer-launch" if method == "launch" else "observer-wake"
+    return {"launch": "observer-launch", "progress": "observer-progress"}.get(method, "observer-wake")
 
 
 def _count_delivery_attempt(delivery: ObserverDelivery, method: str) -> None:
@@ -180,6 +183,13 @@ def _count_delivery_failure(
         delivery.launch_delivery_failures += 1
     else:
         delivery.wake_failures += 1
+    _note_delivery_failure(delivery, method, reason, evidence)
+
+
+def _note_delivery_failure(
+    delivery: ObserverDelivery, method: str, reason: str, evidence: dict[str, Any] | None = None
+) -> None:
+    """Keep the last failure's reason, time, method and evidence, without counting an attempt."""
     delivery.last_failure_reason = reason
     delivery.last_failure_at = time.time()
     delivery.last_failure_method = _delivery_subject(method)
@@ -195,10 +205,14 @@ def _defer_delivery(
     method: str = "",
     evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Count one failed delivery and put its batch on a capped exponential backoff."""
+    """Put a failed delivery's batch on a capped exponential backoff.
+
+    It counts as a failed delivery unless `method` is `progress`.
+    """
 
     delivery = record.delivery
-    _count_delivery_failure(delivery, method or delivery.method or "nudge", reason, evidence)
+    failed = _note_delivery_failure if method == "progress" else _count_delivery_failure
+    failed(delivery, method or delivery.method or "nudge", reason, evidence)
     delivery.stage = DeliveryStage.RETRY_DEFERRED
     delivery.attempts += 1
     delay = min(
@@ -256,11 +270,12 @@ def _wait_for_busy_delivery(
 
 
 def observer_unreachable(record: ObserverRecord) -> bool:
-    """Whether the last replacement one unacknowledged batch may cost has refused its wakes too."""
+    """Whether the last replacement one unacknowledged batch may cost did not take the batch either."""
     delivery = record.delivery
     return (
         delivery.stage != DeliveryStage.IDLE
         and delivery.replacements >= OBSERVER_MAX_REPLACEMENTS
+        and delivery.last_failure_method != "observer-launch"
         and delivery.attempts >= observer_wake_max_attempts()
     )
 
@@ -275,9 +290,9 @@ def _hold_unreachable_observer(
     """
     delivery = record.delivery
     evidence = (
-        f"{delivery.replacements} replaced heads refused the wakes of batch {delivery.delivery_id} "
+        f"{delivery.replacements} replaced heads did not take batch {delivery.delivery_id} "
         f"(through {delivery.through_event}); {delivery.wake_failures} wakes failed in total, "
-        f"the last at {delivery.last_failure_method}: {delivery.last_failure_reason}"
+        f"last failure: {delivery.last_failure_reason}"
     )
     _set_observer_state(record, "unreachable", reason=evidence)
     return {

@@ -35,6 +35,9 @@ from ummanu.kernel.errors import TaskError
 from ummanu.tasks import POST_MERGE_CI_KEY, post_merge_ci_fact
 
 WATCHES_KEY = "post_merge_watches"
+#: Watches that only publish: merges whose card was Blocked by a refused production activation. They stay
+#: out of `watches`, because a watch there authorizes a release of its card.
+RESULT_WATCHES_KEY = "post_merge_result_watches"
 CEILING_ENV = "UMMANU_POST_MERGE_CI_CEILING_SECONDS"
 DEFAULT_CEILING_SECONDS = 3600
 #: How many failed runs have their logs read for the classification; the rest are listed only.
@@ -87,6 +90,36 @@ def open_watch(
         raise HostError(
             f"post-merge watch already exists for {ref}; preserve its result before another merge"
         )
+    live[ref] = _new_watch(task, landing, workspace=workspace, release=release, now=now)
+    return live[ref]
+
+
+def open_result_watch(
+    task: dict[str, Any],
+    payload: dict[str, Any],
+    landing: MergeLanding,
+    *,
+    workspace: str,
+    release: dict[str, Any],
+) -> None:
+    """Watch a landed merge that gives its card no completion; its result is published, nothing settles."""
+    live = payload.setdefault(RESULT_WATCHES_KEY, {})
+    key = f"{task['ref']}@{landing.sha or landing.branch}"
+    if key not in live:
+        live[key] = {
+            **_new_watch(task, landing, workspace=workspace, release=release),
+            "activation_refused": True,
+        }
+
+
+def _new_watch(
+    task: dict[str, Any],
+    landing: MergeLanding,
+    *,
+    workspace: str,
+    release: dict[str, Any],
+    now: float | None = None,
+) -> dict[str, Any]:
     if landing.ci != "github":
         absent = (
             f"the project validates with `validation.ci = {landing.ci}`, not GitHub CI, so the "
@@ -95,10 +128,10 @@ def open_watch(
     else:
         absent = push_trigger_absent_reason(workspace, landing.base) if workspace else ""
     started = time.time() if now is None else now
-    watch = {
+    return {
         "version": 1,
         "id": uuid.uuid4().hex[:16],
-        "ref": ref,
+        "ref": task["ref"],
         "project": str(task.get("project") or ""),
         "sprint": str(task.get("sprint") or ""),
         "base": landing.base,
@@ -113,8 +146,6 @@ def open_watch(
         "last_state": "",
         "result": None,
     }
-    live[ref] = watch
-    return watch
 
 
 def release_merge_marker(watch: dict[str, Any]) -> dict[str, Any]:
@@ -135,7 +166,7 @@ def reconcile_post_merge_watches(
 ) -> list[dict[str, Any]]:
     """Resolve and publish every watch that has an answer this tick."""
     live = watches(payload)
-    outcomes: list[dict[str, Any]] = []
+    outcomes = _publish_result_watches(runtime, payload, records, now=now)
     for ref in sorted(live):
         watch = live[ref]
         if not isinstance(watch, dict):
@@ -218,6 +249,50 @@ def reconcile_post_merge_watches(
     return outcomes
 
 
+def _publish_result_watches(
+    runtime: Any, payload: dict[str, Any], records: dict[str, Any], *, now: float | None
+) -> list[dict[str, Any]]:
+    """Publish and drop every publish-only watch with an answer, whatever its card does meanwhile."""
+    live = payload.get(RESULT_WATCHES_KEY) or {}
+    outcomes: list[dict[str, Any]] = []
+    for key in sorted(live):
+        watch = live[key]
+        if not isinstance(watch, dict):
+            del live[key]
+            continue
+        outcome = {"step": "post-merge-ci", "pilot_ref": watch["ref"]}
+        if not watch.get("result"):
+            watch["result"] = resolve(runtime, watch, now=now)
+            if watch["result"] is None:
+                continue
+            # Durable before publication, as for a release's own watch.
+            runtime.save_records(payload, records)
+        try:
+            publish(runtime, watch)
+        except (TaskError, HostError, OSError, ValueError, TypeError) as exc:
+            outcomes.append(
+                {
+                    **outcome,
+                    "status": "degraded",
+                    "action": "post-merge-ci-publish-failed",
+                    "reason": f"{type(exc).__name__}: {exc}",
+                }
+            )
+            continue
+        del live[key]
+        runtime.save_records(payload, records)
+        outcomes.append(
+            {
+                **outcome,
+                "status": "ok",
+                "action": "post-merge-ci-result-published",
+                "result": watch["result"]["result"],
+                "merge_sha": watch["result"].get("merge_sha", ""),
+            }
+        )
+    return outcomes
+
+
 def resolve(runtime: Any, watch: dict[str, Any], *, now: float | None = None) -> dict[str, Any] | None:
     """The watch's result, or None while it is pending."""
     current = time.time() if now is None else now
@@ -257,6 +332,8 @@ def _fact(
         "merge_sha": str(watch.get("merge_sha") or ""),
         "waited_seconds": waited,
     }
+    if watch.get("activation_refused"):
+        fact["activation_refused"] = True
     if watch.get("repo") and watch.get("merge_sha"):
         fact["merge_url"] = f"https://github.com/{watch['repo']}/commit/{watch['merge_sha']}"
     if reason:
@@ -298,10 +375,17 @@ def _read_ci(runtime: Any, watch: dict[str, Any]) -> dict[str, Any] | None:
         repo = str(watch["repo"])
         required = _required_checks(host, {"project": project})
         run_pages, pages, status = _fetch_answers(host, repo, sha)
+        reading = read_merge_ci(
+            run_pages,
+            pages,
+            status,
+            sha,
+            required,
+            lambda run_id: _answer(host, f"repos/{repo}/actions/runs/{run_id}"),
+        )
     except (HostError, OSError, ValueError, TypeError, AttributeError) as exc:
         watch["last_state"] = safe_one_line(f"CI unreadable: {exc}", limit=300)
         return None
-    reading = read_merge_ci(run_pages, pages, status, sha, required)
     runs = _runs(repo, list(reading.checks))
     if runs:
         watch["last_runs"] = runs
@@ -426,16 +510,10 @@ def read_merge_ci(
     status_answer: str | None,
     sha: str,
     required: list[str],
+    run_by_id: Callable[[str], str | None],
 ) -> CiReading:
-    """The one place raw `gh` answers for the merge commit become a result.
-
-    `green` or `red` needs a complete and exact reading, else it is pending: every page and the combined
-    status have the expected shape and add up to their `total_count`; every check run and the status name
-    exactly `sha`; and a check run that has not passed belongs to a listed workflow run, when it names one.
-    Checks of `dynamic` runs and those `without_superseded` drops do not count.
-
-    The gate's rollup then decides: a terminal failure is red even while a required check is not posted.
-    Without `required`, an unfinished workflow run that is not `dynamic` holds a green.
+    """Judge complete answers for one merge SHA, recovering unlisted runs before the gate rollup.
+    Dynamic and superseded checks do not count. An incomplete reading stays pending.
     """
 
     def pending(reason: str, seen: list[dict[str, Any]] | None = None) -> CiReading:
@@ -451,6 +529,20 @@ def read_merge_ci(
         return pending(short, runs)
     if not all(_count(run.get("id")) is not None for run in workflow_runs):
         return pending("a workflow run has no id", runs)
+    listed = {str(run["id"]) for run in workflow_runs}
+    for item in runs:
+        run_id = _actions_run_id(item)
+        if not run_id or run_id in listed:
+            continue
+        detail = _json_object(run_by_id(run_id))
+        if detail is None or str(_count(detail.get("id"))) != run_id:
+            return pending(f"workflow run {run_id} is not readable yet", runs)
+        if detail.get("head_sha") != sha:
+            return pending(f"workflow run {run_id} does not name the merge commit", runs)
+        if not isinstance(detail.get("event"), str) or not detail["event"].strip():
+            return pending(f"workflow run {run_id} has no event", runs)
+        workflow_runs.append(detail)
+        listed.add(run_id)
     managed = {str(run["id"]) for run in workflow_runs if run.get("event") == "dynamic"}
     runs = [item for item in runs if _actions_run_id(item) not in managed]
     for item in runs:
@@ -462,9 +554,6 @@ def read_merge_ci(
         conclusion = item.get("conclusion")
         if status.lower() == "completed" and (not isinstance(conclusion, str) or not conclusion):
             return pending(f"check run {safe_one_line(item['name'])} completed without a conclusion", runs)
-    listed = {str(run["id"]) for run in workflow_runs}
-    if any(_actions_run_id(item) not in listed | {""} and _check_result(item) != "pass" for item in runs):
-        return pending("a check run belongs to a workflow run that is not listed yet", runs)
     runs = without_superseded(runs, workflow_runs)
     combined = _json_object(status_answer)
     statuses = combined.get("statuses") if combined is not None else None
@@ -564,6 +653,10 @@ def render_fact(fact: dict[str, Any]) -> str:
         lines.append(f"- merge: {fact['merge_url']}")
     if fact.get("reason"):
         lines.append(f"- reason: {fact['reason']}")
+    if fact.get("activation_refused"):
+        lines.append(
+            "- production activation of this merge was refused; the card takes no disposition for it"
+        )
     return "\n".join(lines)
 
 
@@ -621,7 +714,9 @@ __all__ = [
     "CEILING_ENV",
     "DEFAULT_CEILING_SECONDS",
     "POST_MERGE_CI_KEY",
+    "RESULT_WATCHES_KEY",
     "WATCHES_KEY",
+    "open_result_watch",
     "open_watch",
     "publish",
     "reconcile_post_merge_watches",

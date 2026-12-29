@@ -35,6 +35,7 @@ from ummanu.dispatch.po_cards import claim_po_card
 from ummanu.dispatch.state import (
     CLAIM_SKIP_FAILOVER_COLLAPSE,
     CLAIM_SKIP_GIT_ACCESS_UNREACHABLE,
+    CLAIM_SKIP_HEAD_UNAVAILABLE,
     CLAIM_SKIP_OLD_HEAD_STOP_UNCONFIRMED,
     CLAIM_SKIP_RESOURCE_NOT_READY,
     CLAIM_SKIP_SPRINT_RESERVATION_UNVERIFIABLE,
@@ -60,6 +61,7 @@ from ummanu.projects.contract import (
     ContractUnusable,
     ContractVerdict,
 )
+from ummanu.routing_journal import routing_events
 from ummanu.tasks import SprintReservationUnverifiable, _event_payload, assessment_resolution
 
 #: The action token of a card refused at admission because an open sprint reserves its project.
@@ -85,6 +87,13 @@ _NO_CHECKOUT_ACTIONS = _blocked_actions_and_their_infrastructure_twins(
     "contract-preflight-blocked",
     "git-access-preflight-blocked",
     "codex-fanout-blocked",
+)
+#: Blocked actions out of In progress that can come before the card ever had a checkout: the bring-up failed, or
+#: the tick died between the claim and its first record. The audit then decides whether one is required.
+_UNPROVEN_CHECKOUT_ACTIONS = (
+    *_blocked_actions_and_their_infrastructure_twins("bringup-blocked"),
+    "headless-recovery-workspace_missing",
+    "adopt-head-blocked",
 )
 #: Blocked actions out of Validate or Assessment that judged the candidate itself: only new work
 #: continues the card.
@@ -619,7 +628,18 @@ def _prepare_claim(
     ref = task["ref"]
     # Both heads are decided before anything is claimed. A walk that ends with nothing launchable is a
     # claim-skip that names the dead resource.
-    worker_choice = resolve_head(runtime, runtime.catalog.worker_head(task))
+    try:
+        preferred_worker_head = runtime.catalog.worker_head(task)
+        preferred_review_head = runtime.catalog.review_head(task)
+    except HostError as exc:
+        return {
+            "status": "skipped",
+            "step": "head-preflight",
+            "action": CLAIM_SKIP_HEAD_UNAVAILABLE,
+            "pilot_ref": ref,
+            "reason": scrub_host_output(str(exc)),
+        }
+    worker_choice = resolve_head(runtime, preferred_worker_head)
     if not worker_choice.resolved:
         return {
             "status": "skipped",
@@ -633,7 +653,6 @@ def _prepare_claim(
         }
     # A skipped review launches no reviewer: its chain is not walked, so a dead reviewer resource
     # cannot collapse the roles, and the card's routing keeps the canon head.
-    preferred_review_head = runtime.catalog.review_head(task)
     review_choice = resolve_head(runtime, preferred_review_head) if review_required(task) else None
     collapse = None if review_choice is None else _failover_collapse(runtime, worker_choice, review_choice)
     if collapse is not None:
@@ -910,6 +929,8 @@ def resume_point(runtime: Any, task: dict[str, Any]) -> ResumePoint:
     The interrupted round is the one the last dispatcher Blocked move ended, unless a worker round
     opened since; it keeps the rework decision that opened it, except out of Assessment. A rework
     decided on the Blocked card replaces that decision and resumes at the worker stage.
+
+    The checkout is required once the audit proves that a worker was launched on the card.
     """
     ref = str(task["ref"])
     token = re.escape(request_token(ref))
@@ -923,11 +944,14 @@ def resume_point(runtime: Any, task: dict[str, Any]) -> ResumePoint:
     # The round's last worker report, and the one the interrupted round left.
     last_report: tuple[dict[str, Any], str, int] | None = None
     stage_report: tuple[dict[str, Any], str, int] | None = None
+    # Every head that came up on the card, adopted ones included, has a routing event.
+    had_checkout = bool(routing_events(events))
     for index, event in enumerate(events):
         request_id = str(event.get("request_id") or "")
         if match := reports.search(request_id):
             generation = max(generation, int(match[2]))
             last_report = (event, match[1], int(match[2]))
+            had_checkout = True
         dispatcher = _actor_role(event) == "dispatcher"
         if dispatcher and bounce.search(request_id):
             decision = None
@@ -965,6 +989,9 @@ def resume_point(runtime: Any, task: dict[str, Any]) -> ResumePoint:
             stage = _interrupted_stage(request_id, token, source)
             stage_decision = None if source == CardState.ASSESSMENT else decision
             stage_report = last_report
+            had_checkout |= source != CardState.IN_PROGRESS or not _names(
+                request_id, token, _NO_CHECKOUT_ACTIONS + _UNPROVEN_CHECKOUT_ACTIONS
+            )
     _visit, reworked = blocked_rework(events)
     if reworked is not None:
         # Only new work answers the observer's rework.
@@ -980,7 +1007,7 @@ def resume_point(runtime: Any, task: dict[str, Any]) -> ResumePoint:
         admitted_check(_event_payload(report).get("worker_check")) if action == "worker-report-done" else None
     )
     return ResumePoint(
-        require_existing_workspace=stage not in {"", STAGE_ADMISSION},
+        require_existing_workspace=had_checkout and stage not in {"", STAGE_ADMISSION},
         stage=stage,
         decision_id=str(stage_decision.get("event_id") or "") if body and stage_decision else "",
         decision=body,
@@ -997,17 +1024,18 @@ def _actor_role(event: dict[str, Any]) -> str:
     return str(actor.get("role") or "") if isinstance(actor, dict) else ""
 
 
+def _names(request_id: str, token: str, actions: tuple[str, ...]) -> bool:
+    """Whether `request_id` carries one of `actions` for the card of `token`."""
+    return any(re.search(rf"-{re.escape(action)}-{token}(?:-|$)", request_id) for action in actions)
+
+
 def _interrupted_stage(request_id: str, token: str, source: str) -> str:
     """The stage a dispatcher Blocked move out of `source` stopped its attempt at."""
-
-    def names(actions: tuple[str, ...]) -> bool:
-        return any(re.search(rf"-{re.escape(action)}-{token}(?:-|$)", request_id) for action in actions)
-
-    if names(_NO_CHECKOUT_ACTIONS):
+    if _names(request_id, token, _NO_CHECKOUT_ACTIONS):
         return STAGE_ADMISSION
-    if source == CardState.IN_PROGRESS or names(_WORKER_ACTIONS):
+    if source == CardState.IN_PROGRESS or _names(request_id, token, _WORKER_ACTIONS):
         return STAGE_WORKER
-    return STAGE_GATE if names(_GATE_ACTIONS) else STAGE_REVIEW
+    return STAGE_GATE if _names(request_id, token, _GATE_ACTIONS) else STAGE_REVIEW
 
 
 def claim_ready_task(

@@ -36,10 +36,12 @@ from ummanu.board.po_checkpoint import (
 from ummanu.config import validate
 from ummanu.kernel.errors import TaskError
 from ummanu.memory_journal import export_memory_snapshot
+from ummanu.runtime.codex_home import installation_codex_dir, session_roots
 from ummanu.runtime.paths import PIPELINE_STATE_DIR
 from ummanu.tasks import TaskReader, task_audit_for
 
 if TYPE_CHECKING:
+    from ummanu.board.postgres_recovery import BoardSnapshot
     from ummanu.po.attachments import AttachmentInventory
     from ummanu.po.queue import QueueCapture
 
@@ -61,6 +63,10 @@ class DataExport:
     path: Path
     count: int
     source: str
+    #: Files found under each source root that exists.
+    found: tuple[tuple[str, int], ...] = ()
+    #: Expected source roots that do not exist.
+    missing: tuple[str, ...] = ()
 
 
 def manifest_for(data_dir: Path) -> dict[str, Any]:
@@ -112,12 +118,13 @@ def export_board(
     instance_dir: Path,
     reader: TaskReader | None = None,
     sprint_client: Any = None,
+    snapshot: BoardSnapshot | None = None,
 ) -> DataExport:
     data_dir = data_dir.expanduser().resolve()
     board_dir = data_dir / "board"
     _ensure_dir(board_dir, "board data dir")
     cards, history, sprints, outbox, po, owner_events, queue, attachments = _read_board_cut(
-        data_dir, instance_dir, reader, sprint_client
+        data_dir, instance_dir, reader, sprint_client, snapshot
     )
     from ummanu.board.po_attachments_checkpoint import (
         ATTACHMENTS_CHECKPOINT_FILE,
@@ -227,6 +234,8 @@ def export_board(
             raise RuntimeError(f"board export is not restorable: {exc}") from None
         if po is not None:
             _refuse_staged_secrets(staging, instance_dir, notes=notes is not None)
+        if snapshot is not None:
+            snapshot.keep(staging, queue)
         _publish_component_entries(
             staging,
             board_dir,
@@ -338,6 +347,7 @@ def _read_board_cut(
     instance_dir: Path,
     reader: TaskReader | None,
     sprint_client: Any,
+    snapshot: BoardSnapshot | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -353,7 +363,7 @@ def _read_board_cut(
     The PO queue's mutation boundary, which image publication shares, is taken before the bulk lane and
     the snapshot, held while the PO rows, the queue and the captured sessions' image list are read, and
     released before the other reads. Image bytes are read after the cut. The bulk lane covers reads only,
-    never publication or Git.
+    never publication or Git. `snapshot` joins the cut.
     """
     from ummanu.board.sql_cards import SqlCardClient
     from ummanu.dispatch.ownership import bulk_lane
@@ -387,6 +397,8 @@ def _read_board_cut(
                     data_dir, [row["session_id"] for row in po["po_sessions"]]
                 )
             capture_window.close()
+            if snapshot is not None and isinstance(client, SqlCardClient):
+                snapshot.join(client)
             audit_owner = task_audit_for(client, data_dir)
             audit = audit_owner.status()
             if not audit["ok"]:
@@ -710,16 +722,27 @@ def export_transcripts(
     roots: list[Path] | None = None,
     copy: bool = False,
 ) -> DataExport:
+    """Inventory, and with `copy` copy, every transcript under `roots`.
+
+    The default roots are the Claude projects, the Codex sessions of `data_dir` (`session_roots`) and
+    `~/.codex/sessions`. Codex sessions are expected only where a Codex login is.
+    """
     data_dir = data_dir.expanduser().resolve()
-    roots = roots or [CLAUDE_PROJECTS_DIR, CODEX_SESSIONS_DIR]
+    if roots:
+        sources = _source_roots(roots, optional=[])
+    else:
+        codex_home = installation_codex_dir(data_dir)
+        sources = _source_roots(
+            [CLAUDE_PROJECTS_DIR, *([codex_home / "sessions"] if codex_home else [])],
+            optional=[*session_roots(data_dir), CODEX_SESSIONS_DIR],
+        )
     transcripts_dir = data_dir / "transcripts"
     _ensure_dir(transcripts_dir, "transcripts data dir")
 
     entries = []
-    for root in roots:
-        root = root.expanduser().resolve()
-        if not root.exists():
-            continue
+    found = []
+    for root in sources.existing:
+        before = len(entries)
         for path, file_stat in _regular_files_under(root, context="transcript source"):
             if path.suffix != ".jsonl":
                 continue
@@ -731,6 +754,7 @@ def export_transcripts(
                 "mtime": int(file_stat.st_mtime),
             }
             entries.append(entry)
+        found.append((str(root), len(entries) - before))
 
     try:
         staging = Path(tempfile.mkdtemp(prefix=".transcripts-export-", suffix=".tmp", dir=transcripts_dir))
@@ -762,16 +786,28 @@ def export_transcripts(
         _cleanup_staging_dir(staging)
         raise
     return DataExport(
-        path=transcripts_dir / "inventory.json", count=len(entries), source=", ".join(str(p) for p in roots)
+        path=transcripts_dir / "inventory.json",
+        count=len(entries),
+        source=sources.label,
+        found=tuple(found),
+        missing=sources.missing,
     )
 
 
 def export_artifacts(
     data_dir: Path,
     *,
-    workspaces_root: Path = ORCA_WORKSPACES_ROOT,
+    workspaces_root: Path | None = None,
 ) -> DataExport:
+    """Inventory the artifacts and copy the task files of every workspace under `workspaces_root`.
+
+    By default that is `<data_dir>/workspaces` and, when it exists, the legacy Orca root.
+    """
     data_dir = data_dir.expanduser().resolve()
+    sources = _source_roots(
+        [workspaces_root or data_dir / "workspaces"],
+        optional=[] if workspaces_root else [ORCA_WORKSPACES_ROOT],
+    )
     artifacts_dir = data_dir / "artifacts"
     _ensure_dir(artifacts_dir, "artifacts data dir")
 
@@ -789,14 +825,16 @@ def export_artifacts(
             }
         )
 
-    task_docs = _task_artifact_docs(workspaces_root)
-    entries.extend(task_docs)
-
     try:
         staging = Path(tempfile.mkdtemp(prefix=".artifacts-export-", suffix=".tmp", dir=artifacts_dir))
     except OSError as exc:
         raise RuntimeError(f"could not create artifacts export staging: {exc}") from None
     try:
+        found = []
+        for root in sources.existing:
+            docs = _copy_task_docs(root, staging)
+            found.append((str(root), len(docs)))
+            entries.extend(docs)
         _write_json(
             staging / "inventory.json",
             {
@@ -809,14 +847,6 @@ def export_artifacts(
             },
         )
         _write_ndjson(staging / "inventory.ndjson", entries)
-        for entry in task_docs:
-            source = Path(entry["path"])
-            destination = staging / "task-docs" / entry["relative_path"]
-            try:
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, destination, follow_symlinks=False)
-            except OSError as exc:
-                raise RuntimeError(f"could not copy task artifact {entry['relative_path']}: {exc}") from None
         _publish_component_entries(
             staging,
             artifacts_dir,
@@ -829,7 +859,9 @@ def export_artifacts(
     return DataExport(
         path=artifacts_dir / "inventory.json",
         count=len(entries),
-        source=str(workspaces_root),
+        source=sources.label,
+        found=tuple(found),
+        missing=sources.missing,
     )
 
 
@@ -838,10 +870,11 @@ def export_all(
     instance_dir: Path,
     *,
     copy_transcripts: bool = False,
+    snapshot: BoardSnapshot | None = None,
 ) -> dict[str, DataExport]:
     return {
         "memory": export_memory(data_dir, instance_dir),
-        "board": export_board(data_dir, instance_dir=instance_dir),
+        "board": export_board(data_dir, instance_dir=instance_dir, snapshot=snapshot),
         "runs": export_runs(data_dir),
         "transcripts": export_transcripts(data_dir, copy=copy_transcripts),
         "artifacts": export_artifacts(data_dir),
@@ -905,15 +938,49 @@ def _int_or_none(value: Any) -> int | None:
         return None
 
 
+@dataclass(frozen=True)
+class _SourceRoots:
+    existing: tuple[Path, ...]
+    missing: tuple[str, ...]
+    label: str
+
+
+def _source_roots(expected: list[Path], *, optional: list[Path]) -> _SourceRoots:
+    """Each distinct root once; only an absent `expected` one is reported missing."""
+    wanted = dict.fromkeys(root.expanduser().resolve() for root in expected)
+    roots = dict.fromkeys([*wanted, *(root.expanduser().resolve() for root in optional)])
+    existing = tuple(root for root in roots if root.is_dir())
+    return _SourceRoots(
+        existing=existing,
+        missing=tuple(str(root) for root in wanted if root not in existing),
+        label=", ".join(str(root) for root in roots if root in wanted or root in existing),
+    )
+
+
 def _safe_relative_copy_path(root: str, relative: str) -> Path:
     prefix = root.strip("/").replace("/", "__") or "root"
     return Path(prefix) / relative
 
 
+def _copy_task_docs(root: Path, staging: Path) -> list[dict[str, Any]]:
+    """Copy the task files of the workspaces under `root`; one whose workspace is removed meanwhile is left out."""
+    copied = []
+    for entry in _task_artifact_docs(root):
+        copy_path = Path("task-docs") / entry["relative_path"]
+        if (staging / copy_path).exists():
+            copy_path = Path("task-docs") / _safe_relative_copy_path(str(root), entry["relative_path"])
+        try:
+            (staging / copy_path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(entry["path"], staging / copy_path, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise RuntimeError(f"could not copy task artifact {entry['relative_path']}: {exc}") from None
+        copied.append({**entry, "copy_path": copy_path.as_posix()})
+    return copied
+
+
 def _task_artifact_docs(workspaces_root: Path) -> list[dict[str, Any]]:
-    workspaces_root = workspaces_root.expanduser().resolve()
-    if not workspaces_root.is_dir():
-        return []
     entries: list[dict[str, Any]] = []
     try:
         projects = sorted(path for path in workspaces_root.iterdir() if path.is_dir())

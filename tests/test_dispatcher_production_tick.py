@@ -17,6 +17,8 @@ from tests.sql_backend_fixtures import PostgresBoard
 from ummanu._fsutil import try_file_lock, write_json
 from ummanu.checkpoint import CheckpointResult
 from ummanu.dispatch.gate import GateResult
+from ummanu.dispatch.host_runtime.catalog import InstanceCatalog
+from ummanu.dispatch.production import ProbeAbort, _probe_runtime
 from ummanu.dispatch.state import attempt_request_id as _attempt_request_id
 from ummanu.dispatch.watchdog import pid_file_path, stall_seconds
 from ummanu.head_health import HeadReadiness
@@ -895,6 +897,33 @@ class DispatcherProductionTickTests(DispatcherRuntimeCase, unittest.TestCase):
             claimed["skipped_ready"][0]["reason"],
         )
 
+    def test_unknown_worker_does_not_stop_the_ready_scan(self) -> None:
+        self.board.save_metadata(12, head="retired-worker")
+        self._assert_unknown_head_skipped("retired-worker")
+
+    def test_unknown_reviewer_does_not_stop_the_ready_scan(self) -> None:
+        self.board.save_metadata(12, review_head="retired-reviewer")
+        self._assert_unknown_head_skipped("retired-reviewer")
+
+    def _assert_unknown_head_skipped(self, missing: str) -> None:
+        # Unlike the fixture catalogue, the installed catalogue resolves overrides against its profiles.
+        catalog = object.__new__(InstanceCatalog)
+        catalog._heads = {"profiles": self.catalog.profiles, "role_defaults": self.catalog.role_defaults}
+        self.catalog.worker_head = catalog.worker_head
+        self.catalog.review_head = catalog.review_head
+
+        result = self.runtime.production_tick()
+
+        claims = [action for action in result["actions"] if action.get("step") == "claim"]
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(len(claims), 1, result)
+        claimed = claims[0]
+        self.assertEqual(claimed["pilot_ref"], "ummanu-511")
+        self.assertEqual(self.reader.show("ummanu-510")["state"], "ready")
+        self.assertEqual(self.reader.show("ummanu-511")["state"], "in_progress")
+        self.assertEqual([skip["ref"] for skip in claimed["skipped_ready"]], ["ummanu-510"])
+        self.assertIn(missing, claimed["skipped_ready"][0]["reason"])
+
     def test_production_scan_continues_after_a_dead_chain(self) -> None:
         """The other claim-skip, at the same level: nothing launchable anywhere for the first card
         must not cost the second card its tick either."""
@@ -1017,6 +1046,103 @@ class DispatcherProductionTickTests(DispatcherRuntimeCase, unittest.TestCase):
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["active"], ["ummanu-510"])
         self.assertEqual(self.host.prepared, [])
+
+    def lose_the_claim(self) -> None:
+        """Bring the first card's worker up, then leave its record naming another claim than the board."""
+        self.runtime.production_tick()
+        payload = self.runtime.production_state.load()
+        payload["records"]["ummanu-510"]["worker"] = "another-worker"
+        self.runtime.production_state.save(payload)
+        self.host.calls.clear()
+
+    def test_probe_reports_the_stop_of_a_card_with_a_claim_mismatch_and_stops_nothing(self) -> None:
+        self.lose_the_claim()
+
+        result = self.runtime.production_probe()
+
+        self.assertEqual([call for call in self.host.calls if call.startswith("stop")], [])
+        [entry] = [entry for entry in result["would"] if entry["ref"] == "ummanu-510"]
+        self.assertEqual(entry["operation"], "stop_head")
+
+    def test_probe_stops_no_head_of_a_card_moved_back_to_ready(self) -> None:
+        self.runtime.production_tick()
+        self.writer.move(
+            role="po", actor="operator", reference="ummanu-510", target="ready", reason="start over"
+        )
+        self.host.calls.clear()
+
+        result = self.runtime.production_probe()
+
+        self.assertEqual([call for call in self.host.calls if call.startswith("stop")], [])
+        self.assertIn("stop_head", [entry["operation"] for entry in result["would"]])
+
+    def test_probe_leaves_the_cards_of_a_fenced_sprint_alone_and_records_no_fence(self) -> None:
+        self.lose_the_claim()
+        before = self.runtime.production_state.load()
+        # An open sprint without observer metadata: the tick fences it.
+        self.sprints.list = lambda *args, **kwargs: [{"ref": "sprint:1", "reservations": ["ummanu"]}]
+
+        result = self.runtime.production_probe()
+
+        [entry] = [entry for entry in result["would"] if entry["ref"] == "ummanu-510"]
+        self.assertEqual((entry["operation"], entry["step"]), ("none", "observer-fence"))
+        self.assertNotIn("claim", [entry["operation"] for entry in result["would"]])
+        self.assertEqual(self.host.calls, [])
+        self.assertEqual(self.writer.audit.events("sprint:1"), [])
+        self.assertEqual(self.runtime.production_state.load(), before)
+
+    def test_probe_reports_a_fence_it_cannot_evaluate_and_probes_no_card(self) -> None:
+        self.lose_the_claim()
+        with mock.patch.object(self.sprints, "list", side_effect=ValueError("bad row")):
+            result = self.runtime.production_probe()
+
+        self.assertEqual(result["status"], "degraded")
+        self.assertEqual([entry["message"] for entry in result["would"]], ["ValueError"])
+        self.assertEqual(self.host.calls, [])
+
+    def test_probe_refuses_the_methods_it_does_not_know(self) -> None:
+        probe = _probe_runtime(self.runtime)
+        for real, stand_in in (
+            (self.host, probe.host),
+            (self.runtime.writer, probe.writer),
+            (self.runtime.head_health, probe.head_health),
+        ):
+            with self.subTest(stand_in=type(stand_in).__name__):
+                real.erase_everything = mock.Mock()
+                with self.assertRaises(ProbeAbort):
+                    stand_in.erase_everything()
+                real.erase_everything.assert_not_called()
+
+    def test_probe_records_no_provider_verdict(self) -> None:
+        self.runtime.production_tick()
+        error = {"kind": "authentication", "summary": "signed out"}
+        failed = {"state": "failed", "run_id": "", "error": error}
+        with (
+            mock.patch.object(self.host, "provider_failure", return_value=failed, create=True),
+            mock.patch.object(self.runtime.head_health, "record") as record,
+        ):
+            result = self.runtime.production_probe()
+
+        record.assert_not_called()
+        self.assertIn("record", [entry["operation"] for entry in result["would"]])
+
+    def test_probe_host_reads_github_and_changes_nothing_there(self) -> None:
+        run_capture = mock.Mock(return_value="answer")
+        self.host.run_capture = run_capture
+        host = _probe_runtime(self.runtime).host
+        read = ["gh", "api", "repos/acme/widgets/actions/runs/1", "--jq", "."]
+
+        self.assertEqual(host.run_capture(read, "run", cwd=None), "answer")
+        run_capture.reset_mock()
+        for write in (
+            ["gh", "api", "--method", "DELETE", "repos/acme/widgets/git/refs/heads/x"],
+            ["gh", "api", "repos/acme/widgets/git/refs", "-fref=x"],
+            ["gh", "pr", "merge", "1"],
+            ["git", "push"],
+        ):
+            with self.subTest(write=write), self.assertRaises(ProbeAbort):
+                host.run_capture(write, "write")
+        run_capture.assert_not_called()
 
     def test_production_run_backs_off_on_blocked_ticks(self) -> None:
         calls = []

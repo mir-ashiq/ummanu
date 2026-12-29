@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ummanu import _proc
 from ummanu._fsutil import fsync_directory, sha256_file
@@ -39,7 +39,11 @@ from ummanu.data import (
     init_layout,
 )
 from ummanu.infra.export_allowlist import is_exported
+from ummanu.po.queue import QUEUE_DIR_NAME, REFUSED, REFUSED_DIR_NAME, PoQueue, write_durably
 from ummanu.runtime.paths import instance_file as config_file
+
+if TYPE_CHECKING:
+    from ummanu.board.postgres_recovery import BoardSnapshot
 
 PIPELINE_PAUSE_REASON = "ummanu backup create"
 PIPELINE_PAUSE_ACTOR = "ummanu-backup"
@@ -53,6 +57,7 @@ PRODUCT_REPO_ROOT = Path(__file__).resolve().parents[2]
 class BackupResult:
     archive: Path
     manifest: dict[str, Any]
+    exports: dict[str, DataExport]
 
 
 def create_backups(
@@ -85,7 +90,12 @@ def create_backups(
     instance_file = config_file(instance_path.expanduser())
     pause_data_dir = _load_data_dir(instance_file).expanduser().resolve()
     data_dir = data_dir.expanduser().resolve() if data_dir else pause_data_dir
-    from ummanu.board.postgres_recovery import PostgresRecoveryError, inspect_source
+    from ummanu.board.postgres_recovery import (
+        BoardSnapshot,
+        PostgresRecoveryError,
+        create_dump,
+        inspect_source,
+    )
 
     try:
         postgres_config, postgres_metadata = inspect_source(instance_file.parent)
@@ -129,24 +139,33 @@ def create_backups(
                 raise RuntimeError("pipeline pause was not owned by backup create")
 
             init_layout(data_dir)
-            exports = export_all(data_dir, instance_file.parent, copy_transcripts=copy_transcripts)
-
             postgres_dump_path: Path | None = None
-            if "full" in kinds:
-                from ummanu.board.postgres_recovery import create_dump
-
-                # Staging lives beside the archives: the system temp directory may be another filesystem
-                # (EXDEV on the final rename) or, for the dump, invisible to the Docker daemon.
-                dump_staging = Path(
-                    tempfile.mkdtemp(prefix=DUMP_STAGING_PREFIX, suffix=STAGING_SUFFIX, dir=backups_dir)
+            cut_staging = Path(
+                tempfile.mkdtemp(prefix=STAGING_PREFIX, suffix=STAGING_SUFFIX, dir=backups_dir)
+            )
+            temp_paths.append(cut_staging)
+            with BoardSnapshot(cut_staging, postgres_config if "full" in kinds else None) as snapshot:
+                exports = export_all(
+                    data_dir,
+                    instance_file.parent,
+                    copy_transcripts=copy_transcripts,
+                    snapshot=snapshot,
                 )
-                dump_staging.chmod(0o700)
-                temp_paths.append(dump_staging)
-                postgres_dump_path = dump_staging / "postgres.dump"
-                try:
-                    postgres_metadata = create_dump(postgres_config, postgres_dump_path, postgres_metadata)
-                except PostgresRecoveryError as exc:
-                    raise RuntimeError(str(exc)) from None
+                if "full" in kinds:
+                    # Staging lives beside the archives: the system temp directory may be another filesystem
+                    # (EXDEV on the final rename) or, for the dump, invisible to the Docker daemon.
+                    dump_staging = Path(
+                        tempfile.mkdtemp(prefix=DUMP_STAGING_PREFIX, suffix=STAGING_SUFFIX, dir=backups_dir)
+                    )
+                    dump_staging.chmod(0o700)
+                    temp_paths.append(dump_staging)
+                    postgres_dump_path = dump_staging / "postgres.dump"
+                    try:
+                        postgres_metadata = create_dump(
+                            postgres_config, postgres_dump_path, postgres_metadata, snapshot
+                        )
+                    except PostgresRecoveryError as exc:
+                        raise RuntimeError(str(exc)) from None
 
             staged: list[Path] = []
             for kind, final_archive in zip(kinds, final_archives, strict=True):
@@ -157,16 +176,23 @@ def create_backups(
                 payload = staging / ARCHIVE_ROOT
                 payload.mkdir()
 
+                _copy_instance_config(instance_file.parent, payload / "instance", data_dir=data_dir)
+                _copy_data_snapshot(
+                    data_dir, payload / "ummanu-data", backup_kind=kind, live_queue=snapshot.queue is None
+                )
+                try:
+                    _put_board_snapshot(snapshot, payload / "ummanu-data")
+                except OSError as exc:
+                    raise RuntimeError(f"could not put the board export into the archive: {exc}") from None
                 manifest = _build_versions_manifest(
                     created_at=created_at,
                     backup_kind=kind,
                     instance_file=instance_file,
                     data_dir=data_dir,
+                    contents=payload / "ummanu-data",
                     exports=exports,
                     postgres_dump=postgres_metadata if kind == "full" else None,
                 )
-                _copy_instance_config(instance_file.parent, payload / "instance", data_dir=data_dir)
-                _copy_data_snapshot(data_dir, payload / "ummanu-data", backup_kind=kind)
                 if kind == "full" and postgres_dump_path is not None:
                     engine_dump = payload / "engine" / "postgres.dump"
                     engine_dump.parent.mkdir(parents=True)
@@ -184,7 +210,7 @@ def create_backups(
                         + "; ".join(verified.findings)
                     )
                 staged.append(plain_archive)
-                results.append(BackupResult(archive=final_archive, manifest=manifest))
+                results.append(BackupResult(final_archive, manifest, exports))
             for plain_archive, final_archive in zip(staged, final_archives, strict=True):
                 os.replace(plain_archive, final_archive)
             fsync_directory(backups_dir)
@@ -259,6 +285,7 @@ def _build_versions_manifest(
     backup_kind: BackupKind,
     instance_file: Path,
     data_dir: Path,
+    contents: Path,
     exports: dict[str, DataExport],
     postgres_dump: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -282,6 +309,7 @@ def _build_versions_manifest(
         "components": build_components_manifest(
             policy=policy,
             data_dir=data_dir,
+            contents=contents,
             exports=exports,
             postgres_dump=postgres_dump,
         ),
@@ -410,15 +438,40 @@ def _copy_instance_config(source: Path, destination: Path, *, data_dir: Path) ->
     _copy_tree_filtered(source, destination, skip=skip)
 
 
-def _copy_data_snapshot(data_dir: Path, destination: Path, *, backup_kind: BackupKind) -> None:
+def _copy_data_snapshot(
+    data_dir: Path, destination: Path, *, backup_kind: BackupKind, live_queue: bool
+) -> None:
+    """Copy the data directory; without `live_queue` the PO queue, whose files the PO service removes."""
     policy = policy_for(backup_kind)
     if policy is None:
         raise RuntimeError(f"unsupported backup kind: {backup_kind}")
 
     def skip(relative: Path) -> bool:
+        if not live_queue and relative.parts[:1] == (QUEUE_DIR_NAME,):
+            return True
         return should_skip_data_entry(relative, policy=policy)
 
     _copy_tree_filtered(data_dir, destination, skip=skip)
+
+
+def _put_board_snapshot(snapshot: BoardSnapshot, destination: Path) -> None:
+    """Replace the copied live export with the snapshot's, and write the PO queue of the same cut."""
+    from ummanu.board.po_attachments_checkpoint import ATTACHMENTS_CHECKPOINT_FILE
+    from ummanu.board.po_notes_checkpoint import NOTES_CHECKPOINT_FILE
+    from ummanu.board.po_queue_checkpoint import QUEUE_CHECKPOINT_FILE
+
+    if not snapshot.board.is_dir():
+        return
+    # An export writes no file for these when there is nothing to capture.
+    for name in (ATTACHMENTS_CHECKPOINT_FILE, NOTES_CHECKPOINT_FILE, QUEUE_CHECKPOINT_FILE):
+        (destination / "board" / name).unlink(missing_ok=True)
+    shutil.copytree(snapshot.board, destination / "board", dirs_exist_ok=True)
+    if snapshot.queue is not None and snapshot.queue.present:
+        queue = PoQueue(destination)
+        queue.ensure()
+        for item in snapshot.queue.inputs:
+            section = queue.directory / REFUSED_DIR_NAME if item.section == REFUSED else queue.directory
+            write_durably(section / item.name, json.dumps(item.document, ensure_ascii=False))
 
 
 def _filtered_entries(source: Path, *, skip: Callable[[Path], bool]) -> Iterator[tuple[Path, Path]]:

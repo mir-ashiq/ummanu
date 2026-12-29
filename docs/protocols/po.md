@@ -165,13 +165,15 @@ included), a successful event of the worker, reviewer, observer, PO or steward r
 decisions, created cards, comments, the observer's resume, current-task and DoD writes), or an
 observer wake (`is_significant_observer_event`: post-merge CI results, stale rounds, hotfix cards,
 budget events). Other dispatcher comments (vitality, claim announcements, gate telemetry) are not
-movement. With no movement, the sprint's creation counts. When that is older than `STALL_THRESHOLD_SECONDS` (30 minutes;
-a routine gate wait reaches 14), the step records `sprint_stalled` under the dedup key
+movement. With no movement, the sprint's creation counts. The quiet window starts at the later of
+that movement and the last pipeline resume from a drain or freeze. A resume does not settle a stall
+or change its key. After `STALL_THRESHOLD_SECONDS` (30 minutes), the step records `sprint_stalled` under
+the dedup key
 `sprint_stalled:<sprint>:<last movement time, RFC 3339 UTC>`, so repeated ticks over one stall record
 one event. A live observer is no reason to stay silent. A paused dispatcher (any pause mode) and a
 sprint whose observer record is paused record nothing. The text names the sprint, every card not in
 Done with its state, each Blocked card, each card's current ready-skip reason, the last movement time
-and the minutes since, and the observer record's launch state, `idle_since`, `wake_attempts` and
+and the quiet minutes, and the observer record's launch state, `idle_since`, `wake_attempts` and
 `wake_failures`. The production state keeps each sprint's open stall key (`sprint_stalls`); a later
 movement changes the key, and the step then marks that sprint's unread `sprint_stalled` events read
 (`settle_kind`), so the next stall is a new event under its own key. A sprint that leaves `open`
@@ -203,7 +205,8 @@ newest first, each with its class badge (`needs the owner`, `notice`, `stalled`)
 rows highlighted. `?unread=1` from an older link, or any other value, is the unread default. A
 notice's "Mark read" posts `/owner-events/{id}/read`; "Mark all notices read" posts
 `/owner-events/read-all`; both return to the view they were pressed from, and bulk read displays the marked notice count, all remaining needs_owner events, the held count and the
-unheld count that can be read individually (including steward escalations). A board without the table lists no events, with the source `unavailable`, and
+unheld count that can be read individually (including steward escalations), or says that they could not be
+counted when the store fails after the write. A board without the table lists no events, with the source `unavailable`, and
 refuses the two writes (503). From a terminal: `ummanu owner-events list`
 ([Operations](../operations/owner-events.md#owner-events)).
 
@@ -310,7 +313,10 @@ Rollover's first service input freezes predecessor/successor, measured size, thr
 sources in the existing queue/feed metadata. Its audited sprint comment uses that frozen readback,
 then the sprint session is recorded last. `/po` links the successor, whose service input visibly
 explains the byte threshold and links predecessor history; full instructions remain collapsed.
-The new actual session starts its own DoD5 accepted comment boundary. Routine rollover emits no
+The new actual session starts its own DoD5 accepted comment boundary, so its first card brings the
+sprint's comments again: the newest that fit in 64 KiB or a quarter of the budget, whichever is less,
+and a line that names the older ones left out. The newest comment is always there, so only a budget of
+a few KiB can still be used up by the comments of each new session. Routine rollover emits no
 `needs_owner` event.
 
 The request id is bound to the sprint (`po_sprint_session` in `po_requests`, an operation the CHECK

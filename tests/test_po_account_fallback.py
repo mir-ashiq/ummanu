@@ -7,10 +7,8 @@ accounts (the second through its `claude_settings` file) and one codex account; 
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
-import signal
 import stat
 import tempfile
 import unittest
@@ -18,7 +16,14 @@ from pathlib import Path
 from unittest import mock
 
 from tests.owner_event_fakes import FakeOwnerEvents
-from tests.po_cli_fakes import FAKE_CLAUDE, FAKE_CODEX, SETTLE_SECONDS, unscoped_test_launch
+from tests.po_cli_fakes import (
+    FAKE_CLAUDE,
+    FAKE_CODEX,
+    SETTLE_SECONDS,
+    eventually,
+    kill_live_turns,
+    unscoped_test_launch,
+)
 from tests.po_fake_store import FakeBoard, FakePoStore
 from ummanu.board.owner_events import NEEDS_OWNER, PO_SESSION_MOVED_ACCOUNT
 from ummanu.board.production_rights import (
@@ -79,12 +84,7 @@ class PoAccountFallbackTests(unittest.TestCase):
         )
         self.events = FakeOwnerEvents()
         self.service = PoService(self.runner, data_dir=self.data, models=MODELS, owner_events=self.events)
-        self.addCleanup(self.stop_everything)
-
-    def stop_everything(self) -> None:
-        for live in list(self.runner._live.values()):
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(live.process.pid, signal.SIGKILL)
+        self.addCleanup(kill_live_turns, self.runner)
 
     def hold(self, resource: str, until: float = HELD) -> None:
         HeadHealth(None, self.data).record(resource, "exhausted", f"{resource} spent", until=until)
@@ -128,6 +128,58 @@ class PoAccountFallbackTests(unittest.TestCase):
         self.assertEqual(self.calls()[-1]["argv"][-2:], ["--resume", retry["argv"][-1]])
         self.assertEqual(self.accounts()[-1], ("claude", str(self.swarm)))
         self.assertEqual(len(self.events.rows), 1)
+
+    def test_a_turn_avoids_the_account_whose_limit_is_for_its_model(self) -> None:
+        self.runner.head_specs["claude-sonnet"] = HeadSpec.from_profile(
+            "claude-sonnet", {"adapter": "claude", "model": "sonnet", "effort": "high", "resource": "claude-sub"}
+        )
+        health = HeadHealth(None, self.data)
+        health.record("claude-sub", "exhausted", "You've hit your Opus limit", until=HELD)
+        health.record("claude-sub", "ready", "probe succeeded")
+
+        for model, account in (("opus", str(self.swarm)), ("sonnet", None)):
+            session = self.runner.create_session("claude", model, "high")
+            self.assertEqual(self.run_turn(session.session_id, "hello").state, po_store.COMPLETED)
+            self.assertEqual(self.accounts()[-1], ("claude", account))
+
+    def test_a_turn_after_a_stopped_move_goes_on_when_claude_saved_no_conversation(self) -> None:
+        session = self.runner.create_session("claude", "opus", "high")
+        self.assertEqual(self.run_turn(session.session_id, "remember the plum").state, po_store.COMPLETED)
+        self.log.with_name(self.log.name + ".refuse-claude").write_text(limit(HELD) + "\n", encoding="utf-8")
+        self.runner.send(session.session_id, "SLEEP NOPERSIST")
+        eventually(lambda: self.log.with_name(self.log.name + ".pids").exists(), "the moved turn did not start")
+        self.assertEqual(self.runner.stop(session.session_id).state, po_store.INTERRUPTED)
+        lost = self.runner.store.session(session.session_id).cli_session_id
+        self.assertNotEqual(lost, session.cli_session_id)
+
+        turn = self.run_turn(session.session_id, "and now?")
+
+        self.assertEqual(turn.state, po_store.COMPLETED, turn.reason)
+        refused, renewed = self.calls()[-2:]
+        self.assertEqual(refused["argv"][-2:], ["--resume", lost])
+        self.assertEqual(renewed["argv"][-2], "--session-id")
+        self.assertNotIn(renewed["argv"][-1], (lost, session.cli_session_id))
+        self.assertIn("remember the plum", renewed["prompt"])
+        self.assertTrue(renewed["prompt"].endswith("and now?"))
+        # The next turn resumes the new conversation, with nothing repeated.
+        self.assertEqual(self.run_turn(session.session_id, "go on").state, po_store.COMPLETED)
+        self.assertEqual(self.calls()[-1]["argv"][-2:], ["--resume", renewed["argv"][-1]])
+        self.assertEqual(self.calls()[-1]["prompt"], "go on")
+
+    def test_a_removed_conversation_is_replaced_and_a_refusal_there_carries_its_history_once(self) -> None:
+        session = self.runner.create_session("claude", "opus", "high")
+        self.assertEqual(self.run_turn(session.session_id, "remember the plum").state, po_store.COMPLETED)
+        self.log.with_name(self.log.name + ".saved").unlink()
+        self.log.with_name(self.log.name + ".refuse-claude").write_text(limit(HELD) + "\n", encoding="utf-8")
+        turn = self.run_turn(session.session_id, "go on")
+
+        self.assertEqual(turn.state, po_store.COMPLETED, turn.reason)
+        self.assertEqual(self.accounts()[-3:], [("claude", None), ("claude", None), ("claude", str(self.swarm))])
+        moved = self.calls()[-1]["prompt"]
+        self.assertEqual(moved.count("--- session history ---"), 1)
+        self.assertIn("[owner 1] remember the plum", moved)
+        self.assertIn("claude-swarm", moved)
+        self.assertTrue(moved.endswith("go on"))
 
     def test_with_its_own_account_and_the_other_cli_red_a_turn_completes_on_the_ready_account(self) -> None:
         self.hold("claude-sub")

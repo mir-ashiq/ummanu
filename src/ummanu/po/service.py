@@ -462,6 +462,8 @@ class PoService:
         session_id = _required(session_id, "session_id")
         if not str(text or "").strip():
             raise Refused("validation", "an empty message starts no turn")
+        if "\x00" in str(text):
+            raise Refused("validation", "a PO message cannot contain a NUL character")
         if source not in SOURCES:
             raise Refused("validation", f"a PO input comes from {' or '.join(SOURCES)}, not {source!r}")
         if card is not None and source != DISPATCHER_SOURCE:
@@ -529,7 +531,7 @@ class PoService:
         Selected under the submit lock before acceptance; the claim moves the metadata into the feed, so
         a refusal advances no comment position. Facts without `deliver_sprint_comments` select none.
         """
-        from ummanu.po.input_context import comment_position, comments_note
+        from ummanu.po.input_context import comment_position, comments_limit_bytes, comments_note
 
         metadata = {
             "source": DISPATCHER_SOURCE,
@@ -563,7 +565,12 @@ class PoService:
         metadata.update(sprint_ref=sprint_ref, comment_position=len(comments))
         if card.get("input") == OWNER_ANSWER_INPUT and start == len(comments):
             return metadata, ""
-        return metadata, comments_note(sprint_ref, comments, start)
+        try:
+            limit = comments_limit_bytes(self._context_budget()) if start < len(comments) else 0
+        except Refused as exc:
+            # The card is well formed: its input waits until the configuration is repaired.
+            raise Refused("unavailable", str(exc)) from None
+        return metadata, comments_note(sprint_ref, comments, start, limit)
 
     def _production_rule(self, card: dict[str, Any] | None, request_id: str) -> str | None:
         """The production-rights note of an operation input; None for decision cards and owner answers.
@@ -1263,14 +1270,14 @@ def run_po_serve(args: argparse.Namespace) -> int:
 
 
 def _write_process_receipt(data_dir: Path) -> str:
-    """Bind this process to the checkout its code was imported from; a journal line either way."""
+    """Bind this process to its unit file and the checkout its code came from; a journal line either way."""
     from ummanu.infra.process_receipts import ReceiptError
-    from ummanu.installation.upgrade.services import write_po_process_receipt
+    from ummanu.installation.upgrade.services import own_unit_file, write_po_process_receipt
 
     # The checkout this process runs, not the one it was pointed at.
     product_root = Path(__file__).resolve().parents[3]
     try:
-        return f"ummanu po: {write_po_process_receipt(data_dir, product_root)}"
+        return f"ummanu po: {write_po_process_receipt(data_dir, product_root, unit_text=own_unit_file())}"
     except ReceiptError as exc:
         return f"ummanu po: no process receipt was written ({exc}); an upgrade will ask for a restart"
 

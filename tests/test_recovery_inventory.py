@@ -13,13 +13,13 @@ from unittest import mock
 
 from tests.head_registry import write_installed_pair
 from tests.retired_board import LEGACY_ENV, LEGACY_SECRET_IDS, LEGACY_VALUES
-from ummanu.checkpoint import _credential_snapshot
-from ummanu.cli import main
+from ummanu.checkpoint import checkpoint_snapshot
+from ummanu.cli import _recovery_findings, main
 from ummanu.config import validate_instance
 from ummanu.head_health import HeadReadiness
 from ummanu.host import CollectResult, HostInventory
 from ummanu.infra.recovery_inventory import collect_recovery_inventory
-from ummanu.secret_store import initialize_store, set_secret
+from ummanu.secret_store import initialize_store, key_path, set_secret
 from ummanu.secret_words import RECOVERY_WORDS
 from ummanu.status import collect_status
 
@@ -44,8 +44,14 @@ def git(path: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True, text=True)
 
 
+def snapshot_repo(root: Path) -> Path:
+    """The default place of the bare repository the checkpoint publishes, for `fixture(root)`."""
+    return root / "data" / "backup" / "instance.git"
+
+
 class RecoveryInventoryTests(unittest.TestCase):
     def fixture(self, root: Path, recorded: dict | None = None) -> tuple[Path, object]:
+        """A supported installation: a plain live root and its bare snapshot repository."""
         instance = root / "instance"
         data = root / "data"
         instance.mkdir()
@@ -53,16 +59,14 @@ class RecoveryInventoryTests(unittest.TestCase):
             f"version: 1\nname: test\ndata_dir: {data}\noffsite:\n  instance_remote: https://github.com/example/instance.git\n",
             encoding="utf-8",
         )
-        git(instance, "init", "--quiet", "--initial-branch", "main")
-        git(instance, "config", "user.name", "operator")
-        git(instance, "config", "user.email", "operator@example.invalid")
-        git(instance, "add", "instance.yaml")
-        git(instance, "commit", "--quiet", "-m", "fixture")
-        git(instance, "remote", "add", "origin", "https://github.com/example/instance.git")
+        published = snapshot_repo(root)
+        published.mkdir(parents=True)
+        git(published, "init", "--quiet", "--bare")
+        git(published, "remote", "add", "origin", "https://github.com/example/instance.git")
         write_installed_pair(instance, REGISTRY)
         if recorded is not None:
             health = data / "dispatcher" / "resource_health.json"
-            health.parent.mkdir(parents=True)
+            health.parent.mkdir(parents=True, exist_ok=True)
             health.write_text(json.dumps(recorded), encoding="utf-8")
         return instance, validate_instance(instance)
 
@@ -80,7 +84,10 @@ class RecoveryInventoryTests(unittest.TestCase):
     def test_fresh_cache_is_reused_and_stale_offline_is_explicit(self) -> None:
         now = time.time()
         recorded = {
-            "used": {"status": "ready", "reason": "cached green", "checked_at": now},
+            "used": {
+                "status": "ready", "reason": "cached green", "checked_at": now,
+                "model_limits": {"opus": {"reason": "spent", "checked_at": now, "until": 4102444800.0}},
+            },
             "never-used": {"status": "ready", "reason": "old green", "checked_at": now - 1000},
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -92,6 +99,7 @@ class RecoveryInventoryTests(unittest.TestCase):
         rows = {row["resource"]: row for row in snapshot["resources"]}
         self.assertEqual(rows["used"]["source"], "dispatcher-cache")
         self.assertEqual(rows["used"]["state"], "ready")
+        self.assertEqual(rows["used"]["reason"], "cached green; opus is held until 2100-01-01T00:00Z")
         self.assertEqual(rows["never-used"]["state"], "stale")
         self.assertEqual(rows["never-used"]["observed_state"], "ready")
 
@@ -170,13 +178,17 @@ class RecoveryInventoryTests(unittest.TestCase):
 
     def test_git_bypass_is_metadata_only_and_actionable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            instance, report = self.fixture(Path(tmp))
+            _, report = self.fixture(Path(tmp))
             git(
-                instance, "config", "url.https://credential@example.invalid/.insteadOf", "https://github.com/"
+                snapshot_repo(Path(tmp)),
+                "config",
+                "url.https://credential@example.invalid/.insteadOf",
+                "https://github.com/",
             )
             snapshot = collect_recovery_inventory(report, inspect_live=False, checkpoint={})
 
         row = next(row for row in snapshot["bypasses"] if row["kind"] == "insteadOf")
+        self.assertEqual(row["configuration_scope"], "repository")
         self.assertEqual(row["configuration_key"], "url.*.insteadOf")
         self.assertNotIn("credential", json.dumps(row))
         self.assertFalse(row["supported"])
@@ -184,18 +196,18 @@ class RecoveryInventoryTests(unittest.TestCase):
 
     def test_local_checkpoint_remote_is_not_an_authentication_bypass(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            instance, report = self.fixture(Path(tmp))
-            git(instance, "remote", "set-url", "origin", str(Path(tmp) / "checkpoint.git"))
+            _, report = self.fixture(Path(tmp))
+            git(snapshot_repo(Path(tmp)), "remote", "set-url", "origin", str(Path(tmp) / "checkpoint.git"))
             snapshot = collect_recovery_inventory(report, inspect_live=False, checkpoint={})
 
         self.assertFalse(any(row.get("kind") == "manual-transport" for row in snapshot["bypasses"]))
 
     def test_applicable_rewrite_is_visible_for_a_local_checkpoint_remote(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            instance, report = self.fixture(Path(tmp))
+            _, report = self.fixture(Path(tmp))
             local = str(Path(tmp) / "checkpoint.git")
-            git(instance, "remote", "set-url", "origin", local)
-            git(instance, "config", "url.https://example.invalid/.insteadOf", local)
+            git(snapshot_repo(Path(tmp)), "remote", "set-url", "origin", local)
+            git(snapshot_repo(Path(tmp)), "config", "url.https://example.invalid/.insteadOf", local)
             snapshot = collect_recovery_inventory(report, inspect_live=False, checkpoint={})
 
         self.assertTrue(any(row.get("kind") == "insteadOf" for row in snapshot["bypasses"]))
@@ -213,8 +225,13 @@ class RecoveryInventoryTests(unittest.TestCase):
                 purpose="checkpoint",
                 actor="tester",
             )
-            git(instance, "config", "url.ssh://git@example.invalid/.insteadOf", "https://github.com/")
-            credential = _credential_snapshot(instance, {}, time.time())
+            git(
+                snapshot_repo(Path(tmp)),
+                "config",
+                "url.ssh://git@example.invalid/.insteadOf",
+                "https://github.com/",
+            )
+            credential = checkpoint_snapshot(instance)["credential"]
 
         self.assertEqual(credential["state"], "managed-ready")
         self.assertEqual(credential["source"], "encrypted-store")
@@ -318,9 +335,7 @@ class RecoveryInventoryTests(unittest.TestCase):
             (tasks / "audit.jsonl").write_text('{"event":"fixture"}\n', encoding="utf-8")
             runtime = instance / "runtime.env"
             runtime.write_text("FIXTURE=value\n", encoding="utf-8")
-            git(instance, "config", "fixture.read-only", "yes")
-
-            watched = [instance, dispatcher, tasks]
+            watched = [instance, snapshot_repo(root), dispatcher, tasks]
 
             def snapshot() -> dict[str, bytes]:
                 files: dict[str, bytes] = {}
@@ -439,28 +454,73 @@ class RecoveryInventoryTests(unittest.TestCase):
         now = time.time()
         recorded = {"used": {"status": "ready", "reason": "cached", "checked_at": now}}
         with tempfile.TemporaryDirectory() as tmp:
-            instance, report = self.fixture(Path(tmp), recorded)
-            cache = report.data_dir / "dispatcher" / "resource_health.json"
-            before_cache = cache.read_bytes()
-            before_status = subprocess.run(
-                ["git", "-C", str(instance), "status", "--porcelain=v1"],
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout
+            root = Path(tmp)
+            _, report = self.fixture(root, recorded)
+
+            def files() -> dict[Path, bytes]:
+                return {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+            before = files()
             first = collect_recovery_inventory(report, inspect_live=False, now=now, checkpoint={})
             second = collect_recovery_inventory(report, inspect_live=False, now=now, checkpoint={})
-            after_cache = cache.read_bytes()
-            after_status = subprocess.run(
-                ["git", "-C", str(instance), "status", "--porcelain=v1"],
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout
+            after = files()
 
         self.assertEqual(first, second)
-        self.assertEqual(before_cache, after_cache)
-        self.assertEqual(before_status, after_status)
+        self.assertEqual(before, after)
+
+    def test_doctor_names_a_missing_or_locked_checkpoint_credential(self) -> None:
+        def findings(report) -> list[tuple[object, object]]:
+            checkpoint = checkpoint_snapshot(report.instance_path.parent, data_dir=report.data_dir)
+            recovery = collect_recovery_inventory(report, inspect_live=False, checkpoint=checkpoint)
+            return [
+                (row["code"], row["state"])
+                for row in _recovery_findings(recovery)
+                if row.get("consumer") == "checkpoint-github"
+            ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            instance, report = self.fixture(Path(tmp))
+            self.assertEqual(findings(report), [("credential_consumer", "missing/unavailable")])
+
+            initialize_store(instance, phrase=" ".join(RECOVERY_WORDS[:16]), actor="tester")
+            set_secret(
+                instance,
+                secret_id="github.checkpoint-token",
+                value=b"fixture-checkpoint-token",
+                scope="installation",
+                purpose="checkpoint",
+                actor="tester",
+            )
+            self.assertEqual(findings(report), [])
+
+            key_path(instance).unlink()
+            self.assertEqual(findings(report), [("credential_consumer", "locked/unverifiable")])
+
+            # The next push goes to the remote instance.yaml names, whatever the last one used.
+            declared = (instance / "instance.yaml").read_text(encoding="utf-8")
+            (instance / "instance.yaml").write_text(
+                declared.replace("https://github.com/example/instance.git", "git@example.invalid:x/y"),
+                encoding="utf-8",
+            )
+            self.assertEqual(findings(report), [])
+
+    def test_only_a_credential_helper_that_can_answer_for_the_remote_is_a_bypass(self) -> None:
+        github, ssh = "https://github.com/example/instance.git", "git@example.invalid:example/instance.git"
+        for key, value, remote, reported in (
+            ("credential.helper", "store", github, True),
+            ("credential.https://github.com.helper", "store", github, True),
+            ("credential.https://github.com.helper", "", github, False),
+            ("credential.https://gitlab.example.helper", "store", github, False),
+            ("credential.https://*.com.helper", "store", github, True),
+            ("credential.helper", "store", ssh, False),
+        ):
+            with self.subTest(key=key, value=value, remote=remote), tempfile.TemporaryDirectory() as tmp:
+                _, report = self.fixture(Path(tmp))
+                git(snapshot_repo(Path(tmp)), "remote", "set-url", "origin", remote)
+                git(snapshot_repo(Path(tmp)), "config", key, value)
+                with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": "/dev/null"}):
+                    rows = collect_recovery_inventory(report, inspect_live=False, checkpoint={})["bypasses"]
+                self.assertEqual("credential-helper" in [row["kind"] for row in rows], reported)
 
 
 OPENROUTER_PROBE = "python3 -P -m ummanu.runtime.resource_probe --resource openrouter"

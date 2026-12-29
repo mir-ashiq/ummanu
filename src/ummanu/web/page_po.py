@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from html import escape
 from typing import Any
@@ -29,6 +30,7 @@ from ummanu.web.page_parts import (
 )
 from ummanu.web.page_shell import _page
 from ummanu.web.page_values import _mapping
+from ummanu.web.routes import MAX_MESSAGE_FORM_BYTES
 
 PO_NOTICE = (
     "the PO head runs Claude or Codex with full permissions on this host: what is sent here is carried "
@@ -305,6 +307,51 @@ def _po_new_session_form(
     )
 
 
+def po_form_again(
+    action: str,
+    submit: str,
+    *,
+    refusal: dict[str, Any],
+    unread: str,
+    refused: str = "send",
+    kept: Iterable[tuple[str, str]] = (),
+    text: str | None = None,
+    title: str | None = None,
+) -> str:
+    """A refused /po form whose own page cannot be read: the refusal and what was submitted, no store needed.
+
+    `unread` says why the page could not be read. `kept` fields go out again unchanged; `text` and `title` can still be edited.
+    """
+    kept = list(kept)
+    shown = [f"<li>{escape(name)}: {escape(value)}</li>" for name, value in kept if name != "request_id"]
+    body = "\n".join(
+        [
+            "<h1>Product owner</h1>",
+            _po_refusal(refusal, refused),
+            f'<p class="unavailable">The page of this form could not be read: {escape(unread)}</p>',
+            f'<form class="sprint" method="post" action="{escape(action)}">',
+            *(f'<input type="hidden" name="{escape(name)}" value="{escape(value)}">' for name, value in kept),
+            f"<ul>{''.join(shown)}</ul>" if shown else "",
+            (
+                '<div class="field"><label for="po-text">message</label>'
+                f'<textarea id="po-text" name="text">{escape(text)}</textarea></div>'
+                if text is not None
+                else ""
+            ),
+            (
+                '<div class="field"><label for="po-title">title</label>'
+                f'<input type="text" id="po-title" name="title" maxlength="{PO_TITLE_MAX_CHARS}" '
+                f'value="{escape(title)}"></div>'
+                if title is not None
+                else ""
+            ),
+            f'<button type="submit">{escape(submit)}</button>',
+            "</form>",
+        ]
+    )
+    return _page("Product owner", body, nav="po", crumbs=(("PO", "/po"),))
+
+
 def po_session(
     document: dict[str, Any],
     *,
@@ -375,7 +422,10 @@ def po_session(
     )
     message = "\n".join(
         [
-            f'<form class="sprint" id="po-send" method="post" action="{base}/messages">',
+            (
+                f'<form class="sprint" id="po-send" method="post" action="{base}/messages" '
+                f'data-max-bytes="{MAX_MESSAGE_FORM_BYTES}">'
+            ),
             f'<input type="hidden" name="request_id" value="{escape(request_id)}">',
             '<div class="field"><label for="po-text">message</label>',
             f'<textarea id="po-text" name="text">{escape(draft)}</textarea>',

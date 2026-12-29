@@ -26,6 +26,7 @@ from ummanu._fsutil import fsync_directory
 from ummanu.head_health import HeadHealth, HeadReadiness, failure_status, failure_until, until_text
 from ummanu.head_registry import HeadRegistryConfigError, installed_pair
 from ummanu.po import PO_REQUEST_ENV, PO_SESSION_ENV
+from ummanu.po.context_budget import byte_excerpt
 from ummanu.po.models import DEFAULT_EFFORTS, EffortRefused, require_explicit_effort
 from ummanu.po.recovery_admission import PoRecoveryAdmission
 from ummanu.po.restore_context import UNCERTAIN, RestoredContexts
@@ -38,6 +39,7 @@ from ummanu.po.store import (
     OWNER,
     RUNNING,
     SESSION_CREATE,
+    FeedEntry,
     PoStore,
     PoStoreError,
     Session,
@@ -47,7 +49,7 @@ from ummanu.po.workspace import workspace_dir
 from ummanu.runtime.codex_preflight import CodexHomeLoginMissing, resolve_codex_home
 from ummanu.runtime.head.local_pty import protocol
 from ummanu.runtime.head.local_pty.client import HeadHandle, spawn_head
-from ummanu.runtime.head.local_pty.journal import RUN_EXITED, RUN_STARTED, read_events
+from ummanu.runtime.head.local_pty.journal import RUN_EXITED, RUN_STARTED, RUN_STOPPING, read_events
 from ummanu.runtime.head.local_pty.scoped_lifecycle import ScopedHeadLifecycle
 from ummanu.runtime.head.memory import MemoryScopeError
 from ummanu.runtime.head.spec import HeadSpec, load_head_specs
@@ -82,6 +84,8 @@ STDERR_TAIL_BYTES = 2000
 STOP_JOIN_SECONDS = 10.0
 # Claude Code's refusal of `--session-id` for a conversation that already exists (checked on 2.1.270).
 CLAUDE_SESSION_IN_USE = "is already in use"
+# Its refusal of `--resume` for a conversation it does not have, with exit status 1 (checked on 2.1.339).
+CLAUDE_CONVERSATION_MISSING = "No conversation found with session ID"
 # The resource each PO CLI draws on when the head registry names none for it.
 DEFAULT_CLI_RESOURCES = {"claude": "claude-sub", "codex": "openai-sub"}
 # Refusals of the account itself: only the owner can renew its login, plan or quota.
@@ -93,6 +97,36 @@ FALLBACK_CONTEXT_BYTES = 24_000
 
 class RunnerError(RuntimeError):
     """A PO turn could not be started or addressed."""
+
+
+def _fallback_history(feed: list[FeedEntry]) -> str:
+    if not feed:
+        return "(no earlier messages)"
+    lines = [
+        f"[{entry.role} {entry.turn_seq}] {entry.text.strip()}" for entry in feed[-FALLBACK_CONTEXT_ENTRIES:]
+    ]
+    separator = "\n\n"
+    available = FALLBACK_CONTEXT_BYTES - len(separator) * (len(lines) - 1)
+    sizes = [len(line.encode("utf-8")) for line in lines]
+    excess = sum(sizes) - available
+    # Shorten older messages first, reserving each message an equal share before giving newer ones the rest.
+    share = available // len(lines)
+    for index, size in enumerate(sizes):
+        if excess <= 0:
+            break
+        if size > share:
+            limit = max(share, size - excess)
+            lines[index] = byte_excerpt(lines[index], limit, marker="\n[message truncated]")
+            excess -= size - len(lines[index].encode("utf-8"))
+    return separator.join(lines)
+
+
+def _history_section(feed: list[FeedEntry]) -> str:
+    """The recent feed as a new conversation's prompt carries it, before the turn's own input."""
+    return (
+        "The session's recent messages, oldest first, are below; answer the last input as the same PO "
+        f"would.\n\n--- session history ---\n{_fallback_history(feed)}\n--- end of history ---\n\n"
+    )
 
 
 def runs_dir(data_dir: Path | str) -> Path:
@@ -322,6 +356,8 @@ class ScopedPoProcess:
         self.pid = handle.head_pid
         self._supervisor_identity = process_identity(handle.supervisor_pid)
         self.head_loss_reason: str | None = None
+        # The supervisor was told to stop this head, as systemd does when the service or the host goes down.
+        self.stopped = False
 
     def wait(self, timeout: float | None = None) -> int:
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -342,6 +378,8 @@ class ScopedPoProcess:
                         if event.get("head_pid") != self.handle.head_pid:
                             break
                         self.head_loss_reason = event.get("head_loss_reason")
+                        started = max((start["seq"] for start in starts), default=0)
+                        self.stopped = any(stop["seq"] > started for stop in reading.of_kind(RUN_STOPPING))
                         code = event.get("exit_code")
                         number = event.get("signal")
                         return int(code) if code is not None else -int(number or 0)
@@ -494,6 +532,10 @@ class PoRunner:
             return self._owner_outcome(record)
 
     def _remember_outcome(self, session_id: str, seq: int, outcome: dict[str, Any]) -> None:
+        """Save a turn's outcome with its scope owner, without asking the store.
+
+        A turn without a scope has nowhere to keep one.
+        """
         self._terminal(session_id, seq, outcome, settle=False)
 
     @staticmethod
@@ -518,8 +560,9 @@ class PoRunner:
     ) -> bool:
         """Select the outcome, prove the scope empty and commit, all under the owner lock.
 
-        A recorded outcome wins over a later proposal unless that is an interruption. The runner lock
-        serializes turns that have no scope.
+        A recorded outcome wins over a later proposal unless that is an interruption. With `settle` off the
+        proposal is only recorded, and the store is not asked. The runner lock serializes turns that have no
+        scope.
         """
         with self.admission.locked(), self._lock:
             owner = ScopedHeadLifecycle.from_run_dir(self._scope_dir(session_id, seq))
@@ -528,7 +571,7 @@ class PoRunner:
                     return False
                 return self._commit_outcome(session_id, seq, proposed)
             with owner.ownership() as record:
-                if self.store.turn(session_id, seq).state != RUNNING:
+                if settle and self.store.turn(session_id, seq).state != RUNNING:
                     return False
                 selected = self._owner_outcome(record)
                 if proposed is not None and (selected is None or proposed["state"] == INTERRUPTED):
@@ -772,7 +815,7 @@ class PoRunner:
             )
         else:
             established, text = restored
-        account, passed = self._launch_account(session.cli)
+        account, passed = self._launch_account(session.cli, session.model)
         argv = self.argv(session, files, account, established=established)
         files.directory.mkdir(parents=True, exist_ok=True)
         files.prompt.write_text(text, encoding="utf-8")
@@ -872,13 +915,9 @@ class PoRunner:
                 environment[PO_REQUEST_ENV] = request_id
         return environment
 
-    def _finish(
-        self, session_id: str, seq: int, state: str, reason: str, *, resolved_model: str | None = None
-    ) -> bool:
+    def _finish(self, session_id: str, seq: int, state: str, reason: str) -> bool:
         """Settle a turn failed or interrupted through `_terminal`."""
-        return self._terminal(
-            session_id, seq, {"state": state, "reason": reason, "resolved_model": resolved_model}
-        )
+        return self._terminal(session_id, seq, {"state": state, "reason": reason})
 
     def _abandon(self, session_id: str, seq: int, process: Any | None, reason: str) -> None:
         """Kill the process group, settle the turn failed and reap.
@@ -979,7 +1018,7 @@ class PoRunner:
             raise RunnerError("captured source turns cannot be recovered or re-run")
         outcome = self._pending_outcome(turn.session_id, turn.seq)
         if outcome is not None:
-            return self._terminal(turn.session_id, turn.seq, None)
+            return self._commit_ended(turn.session_id, turn.seq, outcome)
         alive = still_running(turn.pid, turn.process_identity)
         scoped = self._cleanup_turn_scope(turn.session_id, turn.seq)
         if restored is not None:
@@ -1101,8 +1140,12 @@ class PoRunner:
                 code = relaunched.wait()
             final_process = relaunched if relaunched is not None else process
             start = OutputStart()
-            tried = {account.resource}
             prompt: str | None = None
+            renewed = self._start_anew(session, account, seq, code, files)
+            if renewed is not None:
+                session, final_process, start, prompt = renewed
+                code = final_process.wait()
+            tried = {account.resource}
             # Each move leaves a resource tried and red, so the walk ends within the registry's accounts.
             while True:
                 fallen = self._fall_over(session, account, seq, code, files, start, tried, prompt)
@@ -1117,6 +1160,7 @@ class PoRunner:
                 code,
                 files,
                 head_loss_reason=getattr(final_process, "head_loss_reason", None),
+                stopped=getattr(final_process, "stopped", False),
                 start=start,
             )
         except Exception as exc:  # noqa: BLE001 - a waiter must never leave a turn running without a word
@@ -1127,6 +1171,12 @@ class PoRunner:
                         seq,
                         FAILED,
                         f"the runner could not settle this turn: {type(exc).__name__}: {exc}",
+                    )
+                else:
+                    print(
+                        f"ummanu po: turn {session.session_id}/{seq} has a saved outcome for recovery to "
+                        f"commit: {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
                     )
             except Exception as nested:  # noqa: BLE001 - the store itself is what failed
                 print(
@@ -1151,12 +1201,19 @@ class PoRunner:
         with self._lock:
             return len(self._live)
 
+    def _can_retry(self, session_id: str, seq: int) -> bool:
+        """Under the admission and runner locks, only an unsettled turn can change providers or resume."""
+        return (
+            self.store.turn(session_id, seq).state == RUNNING
+            and self._pending_outcome(session_id, seq) is None
+        )
+
     def _resume_instead(
         self, session: Session, account: PoAccount, seq: int, code: int, argv: list[str], files: TurnFiles
     ) -> Any | None:
         """Relaunch a Claude turn with --resume, only when the CLI refused its session id as in use.
 
-        A missing-conversation refusal does not qualify; no completed turn is required.
+        A missing-conversation refusal is `_start_anew`'s; no completed turn is required.
         """
         if session.cli != "claude" or code != 1 or "--session-id" not in argv:
             return None
@@ -1165,15 +1222,57 @@ class PoRunner:
         if CLAUDE_SESSION_IN_USE not in self._stderr_tail(files):
             return None
         with self.admission.locked(), self._lock:
-            if self.store.turn(session.session_id, seq).state != RUNNING:
-                return None
-            if self._pending_outcome(session.session_id, seq) is not None:
+            if not self._can_retry(session.session_id, seq):
                 return None
             process = self._launch(session, seq, self.argv(session, files, account, established=True), files)
             live = self._live.get((session.session_id, seq))
             if live is not None:
                 live.process = process
         return process
+
+    def _start_anew(
+        self, session: Session, account: PoAccount, seq: int, code: int, files: TurnFiles
+    ) -> tuple[Session, Any, OutputStart, str] | None:
+        """Relaunch a turn whose Claude conversation is gone in a new one that begins with the recent feed.
+
+        Claude has no conversation under the id when the turns since it was chosen were stopped before
+        Claude saved them, or when Claude's own cleanup removed it. The refused turn did no work. The
+        refusal has to name the session's present id: a re-run appends to the files of the attempt before
+        it. The last item of the answer is the turn's own input, for `_fall_over`.
+        """
+        refusal = f"{CLAUDE_CONVERSATION_MISSING}: {session.cli_session_id}"
+        if session.cli != "claude" or code != 1 or refusal not in self._stderr_tail(files):
+            return None
+        if self.restored_contexts.context(session.session_id) is not None:
+            return None
+        with self.admission.locked(), self._lock:
+            if not self._can_retry(session.session_id, seq):
+                return None
+            prompt = files.prompt.read_text(encoding="utf-8")
+            feed = [entry for entry in self.store.feed(session.session_id) if entry.turn_seq < seq]
+            renewed = self.store.switch_cli(
+                session.session_id,
+                cli=session.cli,
+                model=session.model,
+                effort=session.effort,
+                cli_session_id=str(uuid.uuid4()),
+            )
+            files.prompt.write_text(
+                "[ummanu] Claude no longer has this PO session's earlier conversation, so the session "
+                f"continues here in a new one. {_history_section(feed)}{prompt}",
+                encoding="utf-8",
+            )
+            start = OutputStart.now(files)
+            process = self._launch(renewed, seq, self.argv(renewed, files, account), files)
+            live = self._live.get((session.session_id, seq))
+            if live is not None:
+                live.process = process
+        print(
+            f"ummanu po: turn {session.session_id}/{seq}: claude has no conversation {session.cli_session_id}; "
+            f"the session continues in the new conversation {renewed.cli_session_id}",
+            file=sys.stderr,
+        )
+        return renewed, process, start, prompt
 
     def _settle(
         self,
@@ -1183,61 +1282,88 @@ class PoRunner:
         files: TurnFiles,
         *,
         head_loss_reason: str | None = None,
+        stopped: bool = False,
         start: OutputStart,
     ) -> None:
+        """Commit the outcome of an ended turn, saved first so that a store that fails here loses nothing.
+
+        The failure of a CLI that was stopped from outside is not saved: when the store went down with it,
+        recovery re-runs the turn the shutdown cut off.
+        """
         with self.admission.locked(), self._lock:
-            if self.store.turn(session.session_id, seq).state != RUNNING:
-                return
-            stdout = files.stdout.read_bytes()[start.stdout :].decode("utf-8", errors="replace")
-            self._capture_thread_id(session, files.stdout, stdout)
-            if session.cli == "claude":
-                answer, missing = claude_final_answer(stdout)
-                resolved = claude_resolved_model(stdout)
-            else:
-                answer, missing = self._codex_final_answer(files)
-                resolved = codex_resolved_model(
-                    self.codex_home(), session.cli_session_id or codex_thread_id(stdout)
+            outcome = self._read_outcome(session, code, files, head_loss_reason=head_loss_reason, start=start)
+            cut_off = stopped or code in (-signal.SIGTERM, 128 + signal.SIGTERM)
+            if outcome["state"] != FAILED or not cut_off:
+                self._remember_outcome(session.session_id, seq, outcome)
+            if self.store.turn(session.session_id, seq).state == RUNNING:
+                self._commit_ended(session.session_id, seq, outcome)
+
+    def _commit_ended(self, session_id: str, seq: int, outcome: dict[str, Any]) -> bool:
+        """Commit what `_read_outcome` answered for a running turn, with what it tells about the session."""
+        if outcome.get("thread_id"):
+            self.store.set_cli_session_id(session_id, outcome["thread_id"])
+        native = outcome.get("restore_native_id")
+        if native is not None and native != self.store.session(session_id).cli_session_id:
+            outcome = {"state": INTERRUPTED, "reason": UNCERTAIN}
+        return self._terminal(session_id, seq, outcome)
+
+    def _read_outcome(
+        self,
+        session: Session,
+        code: int,
+        files: TurnFiles,
+        *,
+        head_loss_reason: str | None,
+        start: OutputStart,
+    ) -> dict[str, Any]:
+        """How an ended turn came out, from its files alone: the store is not asked.
+
+        `thread_id` is the Codex conversation the session does not know yet, for whoever commits the outcome.
+        """
+        stdout = files.stdout.read_bytes()[start.stdout :].decode("utf-8", errors="replace")
+        thread_id = codex_thread_id(stdout) if session.cli == "codex" else None
+        if session.cli == "claude":
+            answer, missing = claude_final_answer(stdout)
+            resolved = claude_resolved_model(stdout)
+        else:
+            answer, missing = self._codex_final_answer(files)
+            try:
+                resolved = codex_resolved_model(self.codex_home(), session.cli_session_id or thread_id)
+            except CodexHomeLoginMissing:
+                resolved = None  # the model's name is not worth the answer
+        outcome: dict[str, Any] = {"resolved_model": resolved}
+        if thread_id and not session.cli_session_id:
+            outcome["thread_id"] = thread_id
+        if code != 0:
+            reason = f"{session.cli} exited with status {code}"
+            if head_loss_reason:
+                reason = f"{head_loss_reason}: {reason}"
+            tail = self._stderr_tail(files, start.stderr)
+            return {**outcome, "state": FAILED, "reason": f"{reason}: {tail}" if tail else reason}
+        if answer is None:
+            return {**outcome, "state": FAILED, "reason": missing or "no final answer"}
+        restored = self.restored_contexts.context(session.session_id)
+        if restored is not None and restored["phase"] == "launching":
+            native = (
+                thread_id
+                if session.cli == "codex"
+                else next(
+                    (
+                        document.get("session_id")
+                        for document in _json_documents(stdout)
+                        if isinstance(document, dict) and document.get("type") == "result"
+                    ),
+                    None,
                 )
-            if code != 0:
-                reason = (
-                    f"{head_loss_reason}: {session.cli} exited with status {code}"
-                    if head_loss_reason
-                    else f"{session.cli} exited with status {code}"
-                )
-                tail = self._stderr_tail(files, start.stderr)
-                if tail:
-                    reason += f": {tail}"
-                self._finish(session.session_id, seq, FAILED, reason, resolved_model=resolved)
-            elif answer is None:
-                self._finish(
-                    session.session_id, seq, FAILED, missing or "no final answer", resolved_model=resolved
-                )
-            else:
-                outcome: dict[str, Any] = {"state": COMPLETED, "answer": answer, "resolved_model": resolved}
-                restored = self.restored_contexts.context(session.session_id)
-                if restored is not None and restored["phase"] == "launching":
-                    native = (
-                        codex_thread_id(stdout)
-                        if session.cli == "codex"
-                        else next(
-                            (
-                                document.get("session_id")
-                                for document in _json_documents(stdout)
-                                if isinstance(document, dict) and document.get("type") == "result"
-                            ),
-                            None,
-                        )
-                    )
-                    if (
-                        not isinstance(native, str)
-                        or not native
-                        or (session.cli == "claude" and native != session.cli_session_id)
-                        or native != self.store.session(session.session_id).cli_session_id
-                    ):
-                        self._finish(session.session_id, seq, INTERRUPTED, UNCERTAIN)
-                        return
-                    outcome["restore_native_id"] = native
-                self._terminal(session.session_id, seq, outcome)
+            )
+            if (
+                not isinstance(native, str)
+                or not native
+                or (session.cli == "claude" and native != session.cli_session_id)
+            ):
+                return {**outcome, "state": INTERRUPTED, "reason": UNCERTAIN}
+            outcome["restore_native_id"] = native
+        return {**outcome, "state": COMPLETED, "answer": answer}
 
     # --- provider fallback ---------------------------------------------------------------------
 
@@ -1255,27 +1381,28 @@ class PoRunner:
                 found[spec.resource] = PoAccount(spec.resource, spec.claude_settings)
         return list(found.values()) or [PoAccount(DEFAULT_CLI_RESOURCES[cli])]
 
-    def _launch_account(self, cli: str) -> tuple[PoAccount, HeadReadiness | None]:
-        """The CLI's first account not held red, with the red verdict of its own account when that one is
+    def _red(self, model: str) -> dict[str, HeadReadiness]:
+        """The resources that would refuse a turn on `model` now."""
+        return HeadHealth(None, self.data_dir).red_resources(model=model)
+
+    def _launch_account(self, cli: str, model: str) -> tuple[PoAccount, HeadReadiness | None]:
+        """The CLI's first account not held red for `model`, with the red verdict of its own account when that one is
         passed over; its own account when every one is held red."""
         accounts = self.accounts(cli)
-        red = HeadHealth(None, self.data_dir).red_resources()
+        red = self._red(model)
         ready = next((account for account in accounts if account.resource not in red), accounts[0])
         return ready, (None if ready == accounts[0] else red[accounts[0].resource])
 
-    def _ready_account(self, cli: str, tried: set[str]) -> PoAccount | None:
-        red = HeadHealth(None, self.data_dir).red_resources()
+    def _ready_account(self, cli: str, model: str, tried: set[str]) -> PoAccount | None:
+        red = self._red(model)
         return next(
             (account for account in self.accounts(cli) if account.resource not in tried | red.keys()), None
         )
 
     def _provider_failure(
-        self, session: Session, account: PoAccount, code: int, files: TurnFiles, start: OutputStart
+        self, session: Session, code: int, files: TurnFiles, start: OutputStart
     ) -> ProviderError | None:
-        """The provider refusal in a failed turn's output, or None.
-
-        A refusal marks `account`'s resource red until its reset or a bounded backoff.
-        """
+        """The provider refusal in a failed turn's output, or None. Reads the turn's files only."""
         try:
             stdout = files.stdout.read_bytes()[start.stdout :].decode("utf-8", errors="replace")
         except OSError:
@@ -1286,24 +1413,25 @@ class PoRunner:
             answer, _missing = self._codex_final_answer(files)
         if code == 0 and answer is not None:
             return None
-        failure = po_provider_error(session.cli, stdout, self._stderr_tail(files, start.stderr))
-        if failure is not None:
-            resource = account.resource
-            now = time.time()
-            try:
-                HeadHealth(None, self.data_dir, owner_events=self.store).record(
-                    resource,
-                    failure_status(failure.kind),
-                    f"provider error in a PO turn on {session.cli}/{session.model}: {failure.summary}",
-                    now=now,
-                    until=failure_until(failure.kind, failure.reset_at, now),
-                )
-            except Exception as exc:  # noqa: BLE001 - the fallback below does not depend on it
-                print(
-                    f"ummanu po: could not record {resource} red: {type(exc).__name__}: {exc}",
-                    file=sys.stderr,
-                )
-        return failure
+        return po_provider_error(session.cli, stdout, self._stderr_tail(files, start.stderr))
+
+    def _hold_red(self, session: Session, account: PoAccount, failure: ProviderError) -> None:
+        """Mark `account`'s resource red until the refusal's reset or a bounded backoff."""
+        resource = account.resource
+        now = time.time()
+        try:
+            HeadHealth(None, self.data_dir, owner_events=self.store).record(
+                resource,
+                failure_status(failure.kind),
+                f"provider error in a PO turn on {session.cli}/{session.model}: {failure.summary}",
+                now=now,
+                until=failure_until(failure.kind, failure.reset_at, now),
+            )
+        except Exception as exc:  # noqa: BLE001 - the fallback does not depend on it
+            print(
+                f"ummanu po: could not record {resource} red: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
 
     def _fall_over(
         self,
@@ -1320,34 +1448,39 @@ class PoRunner:
 
         Another ready account of the same CLI comes first when the refusal is the account's or its
         resource was already red; then `fallback_choice`'s CLI. `prompt` is the turn's own input, None to
-        read it from the prompt file. None means the turn stays where it is.
+        read it from the prompt file. None means the turn stays where it is; without a refusal that is
+        answered before the first store call, so `_settle` saves the outcome whatever state the store is in.
         """
         if self.fallback_choice is None:
             return None
         if self.restored_contexts.context(session.session_id) is not None:
             return None
-        already = HeadHealth(None, self.data_dir).red_resources()
-        failure = self._provider_failure(session, account, code, files, start)
+        failure = self._provider_failure(session, code, files, start)
         if failure is None:
             return None
+        # Stop kills the process before it commits the interruption. A retry notice in
+        # that process's output is not a provider refusal.
+        with self.admission.locked(), self._lock:
+            if not self._can_retry(session.session_id, seq):
+                return None
+            already = self._red(session.model)
+            self._hold_red(session, account, failure)
         choice = self.fallback_choice(session)
         other = choice if choice is not None and choice[0] != session.cli else None
         refused = f"turn {session.session_id}/{seq} refused by {session.cli} on {account.resource} ({failure.summary})"
         target: tuple[str, str, str, PoAccount] | None = None
         if failure.kind in ACCOUNT_FAILURE_KINDS or account.resource in already:
-            same = self._ready_account(session.cli, tried)
+            same = self._ready_account(session.cli, session.model, tried)
             if same is not None:
                 target = (session.cli, session.model, session.effort, same)
         if target is None and other is not None:
             target = self._other_cli(other, tried, refused)
         if target is None:
-            self._no_account(session, seq, (session.cli, *(other[:1] if other else ())))
+            self._no_account(session, seq, ((session.cli, session.model), *((other[:2],) if other else ())))
             return None
         cli, model, effort, joined = target
         with self.admission.locked(), self._lock:
-            if self.store.turn(session.session_id, seq).state != RUNNING:
-                return None
-            if self._pending_outcome(session.session_id, seq) is not None:
+            if not self._can_retry(session.session_id, seq):
                 return None
             if prompt is None:
                 try:
@@ -1373,7 +1506,7 @@ class PoRunner:
             f"ummanu po: {refused}; the session continues on {cli}/{model} on {joined.resource}",
             file=sys.stderr,
         )
-        held = HeadHealth(None, self.data_dir).red_resources().get(account.resource)
+        held = self._red(session.model).get(account.resource)
         self._moved(
             TurnMove(
                 session,
@@ -1394,9 +1527,9 @@ class PoRunner:
     ) -> tuple[str, str, str, PoAccount] | None:
         """fallback_choice's CLI, model and effort on its first ready account, or None with a journal line."""
         cli, model, effort = choice
-        ready = self._ready_account(cli, tried)
+        ready = self._ready_account(cli, model, tried)
         if ready is None:
-            red = HeadHealth(None, self.data_dir).red_resources()
+            red = self._red(model)
             states = ", ".join(
                 f"{account.resource} {red[account.resource].status} until {until_text(red[account.resource].until)}"
                 if account.resource in red
@@ -1419,16 +1552,19 @@ class PoRunner:
                 return None
         return cli, model, effort, ready
 
-    def _no_account(self, session: Session, seq: int, clis: tuple[str, ...]) -> None:
-        """Tell on_no_account when every account of `clis` is held red."""
+    def _no_account(self, session: Session, seq: int, choices: tuple[tuple[str, str], ...]) -> None:
+        """Tell on_no_account when every account of each CLI and model in `choices` is held red."""
         if self.on_no_account is None:
             return
-        red = HeadHealth(None, self.data_dir).red_resources()
-        resources = list(dict.fromkeys(account.resource for cli in clis for account in self.accounts(cli)))
-        if any(resource not in red for resource in resources):
-            return
+        held: dict[str, HeadReadiness] = {}
+        for cli, model in choices:
+            red = self._red(model)
+            for account in self.accounts(cli):
+                if account.resource not in red:
+                    return
+                held.setdefault(account.resource, red[account.resource])
         try:
-            self.on_no_account(session, seq, {resource: red[resource] for resource in resources})
+            self.on_no_account(session, seq, held)
         except Exception as exc:  # noqa: BLE001 - a listener never unsettles a turn
             print(
                 f"ummanu po: after turn {session.session_id}/{seq} found no account: {type(exc).__name__}: {exc}",
@@ -1461,21 +1597,10 @@ class PoRunner:
             feed = [entry for entry in self.store.feed(previous.session_id) if entry.turn_seq < seq]
         except Exception:  # noqa: BLE001 - the rerun goes ahead without its history
             feed = []
-        lines: list[str] = []
-        size = 0
-        for entry in reversed(feed[-FALLBACK_CONTEXT_ENTRIES:]):
-            line = f"[{entry.role} {entry.turn_seq}] {entry.text.strip()}"
-            size += len(line.encode("utf-8"))
-            if size > FALLBACK_CONTEXT_BYTES:
-                break
-            lines.append(line)
-        history = "\n\n".join(reversed(lines)) or "(no earlier messages)"
         return (
             f"[ummanu] This PO session ran on {previous.cli}/{previous.model} ({left.resource}) until its "
             f"provider refused this turn ({failure.summary}). It continues here on {moved.cli}/{moved.model} "
-            f"({joined.resource}) in a new conversation. The session's recent messages, oldest first, are "
-            "below; answer the last input as the same PO would.\n\n"
-            f"--- session history ---\n{history}\n--- end of history ---\n\n{prompt}"
+            f"({joined.resource}) in a new conversation. {_history_section(feed)}{prompt}"
         )
 
     def codex_home(self) -> Path:

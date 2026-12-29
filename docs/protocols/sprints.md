@@ -125,7 +125,9 @@ the observer's disposition moves need no sprint override. Before anything is wri
 move the plan would make is checked against the Card transition table for the closing role; a close with
 a move its role may not make (for the observer, any card still in Assessment) is refused whole as
 `close_plan_forbidden` (exit 3, `owner_conflict` in the operation layer), naming each card and its
-column, and writes nothing. The observer decides such a card with `task decide` before it closes.
+column, and writes nothing. The observer decides such a card with `task decide` before it closes. No
+role's close moves a card out of Post-merge CI: a plan with `done` or `drop` for one is refused the same
+way, and a non-green result is closed with [`task dispose-post-merge`](#manual-disposition) first.
 
 A write whose role is `po` and whose actor is `observer` is refused as `role_masquerade` (exit 3), with a
 message naming `--role observer`, before anything is read or written. It is one check,
@@ -192,7 +194,11 @@ resolved routing fields so terminal archival is not blocked; `archive` still ref
 without that `sprint_ref` are not considered. Product and Issue records are never closure targets, even if
 malformed metadata links one to the sprint. The close is one PostgreSQL transaction: a failure rolls back
 every archive, issue close, disposition and status write, and a retry is a fresh close that may state other
-decisions. A repeat of a committed close is answered from its one close event; a repeat stating other
+decisions. The close locks its cards and the issues it closes before that transaction, as every other writer
+of them does. It waits up to 30 s for a write or a workspace cleanup that holds one of them (once more for
+each card that arrives meanwhile), then writes nothing and answers `backend_unavailable` naming it: repeat
+the same request id. A card created meanwhile is either among the cards the close decides on, or refused
+with `closed`. A repeat of a committed close is answered from its one close event; a repeat stating other
 decisions, another reason or another closeout is refused. Sprints without reservations are closed without
 archiving cards and declare no issues, so they need no decisions.
 
@@ -226,6 +232,9 @@ and writes nothing. Also refused that way: an unknown ref, a ref decided twice, 
 empty reason, an unknown field or section, a non-string key (`1: x`), an unparsable file. `actual` is
 required by the two confirmations and refused on every other decision.
 
+A repeat of a committed close under its request id answers that close. Under any other id a `closed`
+sprint is refused with `closed` (exit 3), naming the close on record; a `stopped` sprint can be closed.
+
 Already archived cards are outside the close's frozen active target set. They remain visible through
 `task list --sprint`, while close and its retries preserve their rows, audit and cleanup obligations.
 
@@ -235,7 +244,8 @@ nothing to the issue; the close event carries the basis.
 A disposition ends with the card archived. `done` moves it to Done; `drop` moves it through Ready (the
 edge that releases a retained worker). Both moves carry the disposition's reason as the card comment,
 and the archive carries it again. A card whose dispatcher work is still live is refused with
-`live_work`, naming it; settle the head first.
+`live_work`, naming it; settle the head first. A card in Post-merge CI is refused with
+`close_plan_forbidden`, with live work or without.
 
 `closed` is published as the last step. The terminal phase order is the verdicts on the declared issues, the archival of the Done cards, the dispositions, the knowledge closeout, then the
 status, then the reserved-project index and completion of the transaction. An interrupted close rolls back:
@@ -272,12 +282,13 @@ in Ready. Both are recorded in the close event with their prose.
 #### The closeout a close writes
 
 A close writes one knowledge document as a step of the close, into `state/knowledge` through
-`write_knowledge_document`. Its path, `closeouts/<day>-<sprint-ref>.md`, uses the UTC day of the close.
+`write_knowledge_document`. Its path, `closeouts/<day>-<sprint-ref>-<close>.md`, uses the UTC day of the
+close and a short hash of its request id, so a close after a reopen keeps the earlier closeout.
 
 The step runs under a derived request id like every other terminal step, but the document is a file outside
-the SQL transaction: a close that fails after writing it leaves it there. A retry on the same day replaces
-it; a retry on a later day writes a second document under that day. The step runs before the status, so a
-sprint that reads `closed` has its closeout.
+the SQL transaction: a close that fails after writing it leaves it there. A retry with the same request id
+on the same day replaces it; a retry with another id or on a later day writes a second document. The step
+runs before the status, so a sprint that reads `closed` has its closeout.
 
 The account of what was achieved, what is unfinished and the owner's decision about the remainder is
 supplied by the caller and carried verbatim. The close adds what only it knows: the sprint, who closed
@@ -439,6 +450,11 @@ Claims, routing, reports, validation telemetry and observer-authored writes do n
 prompt; the next ordinary reconciliation reads one durable audit snapshot and closes the batch only on
 the matching resume. Delivery never polls the board or calls an observer-facing `Monitor` command.
 
+A replacement that starts or is adopted gets its full wake retry budget. Failed launches still count
+in delivery evidence. A refused Codex fan-out check blocks the observer without a scheduled retry.
+If the dispatcher stopped after initialising the observer repository, the next launch finishes the
+root commit before creating a workspace.
+
 #### Post-merge CI
 
 After a release, the observer is woken on the post-merge CI result, not on the merge. When a release
@@ -462,8 +478,10 @@ combined status) and judges it in one place, `post_merge.read_merge_ci`, with th
 `validation.required_checks` when declared. The result is terminal only for a reading that is complete
 and exact: every answer a well-formed JSON object of the expected shape, every check run and the status
 naming the full merge commit, the check runs read across all pages adding up to `total_count`, every
-check run that has not passed belonging to a listed workflow run, and, for `green`, every required check
-present. The watch resolves to exactly one of:
+Actions run named by a check accounted for and, for `green`, every required check present.
+If the list omits a named run, the watch reads `actions/runs/{id}` once for that run in the tick.
+An unreadable run or a mismatch in its id or full `head_sha` keeps the watch pending. Checks of
+`dynamic` runs are excluded whichever way the watch found the run. The watch resolves to exactly one of:
 
 - `green` — every selected check finished successfully and, without `validation.required_checks`, every
   workflow run on the commit except `dynamic` ones has completed;
@@ -498,6 +516,10 @@ observer wake. The release into Post-merge CI emits `card.released`.
 If the current card is outside Done and Post-merge CI, the watch keeps reading and publishing its
 actual merge result, then retires without settlement or after-merge enqueue. The committed result
 remains evidence; a Blocked or reworked card receives no completion authority from that watch.
+
+A merge whose production activation was refused is watched apart, under `post_merge_result_watches`: its
+result is published on the card and the sprint and the watch ends, whatever the card does meanwhile. It
+authorizes no release, settles nothing and asks for no manual disposition.
 
 Pending stays Post-merge CI. Red, absent and timeout publish their result and leave the card there
 without a worker, automatic rework, hotfix or ignore. No role can use generic `task move` to enter
@@ -782,7 +804,10 @@ unreachable board returns `sprint_guard_unavailable`. Closing or stopping a spri
 ### Task writes and the audit
 
 Sprint mutations share the board event log and pending-audit recovery with card mutations, carry the
-sprint reference as `ref`, and a repeated `--request-id` returns the committed event.
+sprint reference as `ref`, and a repeated `--request-id` returns the committed event. An id is repeated
+only for the same operation, sprint and input: with any other it is refused (`validation`) and writes
+nothing. The input of `sprint resume` is the entry without `recorded_at`, plus the delivery it acknowledges;
+`sprint allow-production` compares the project and not the reason.
 
 Every write passes role guards and transition checks. A mutation first receives an append-only pending
 audit event, is checked against the live board, and only then counts as committed. An unresolved

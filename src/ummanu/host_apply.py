@@ -12,13 +12,14 @@ what is installed. A resource that failed to install is never recorded.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pwd
 import stat
 import subprocess
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,8 @@ class ApplyResult:
     runtime_changes: list[PlanChange] = field(default_factory=list)
     runtime_findings: list[str] = field(default_factory=list)
     preserved_runtime_scopes: list[str] = field(default_factory=list)
+    # systemd still held an older definition of a unit this run did not write.
+    owed_reload: bool = False
 
     @property
     def ok(self) -> bool:
@@ -81,6 +84,8 @@ class ApplyResult:
             for change in [*self.changes, *self.runtime_changes]
             if change.action != "unchanged"
         ]
+        if self.owed_reload:
+            lines.append("daemon-reload: systemd held an older unit definition")
         for conflict in self.conflicts:
             lines.append(f"conflict: {conflict.kind} {conflict.name} is not owned by this instance")
         lines.extend(f"error: {message}" for message in self.errors)
@@ -105,7 +110,15 @@ class UnitInstaller(ABC):
     def remove(self, name: str) -> None: ...
 
     @abstractmethod
+    def reset_failed(self, name: str) -> None:
+        """Drop the failed state systemd keeps for a unit. Fails when the unit is not loaded."""
+
+    @abstractmethod
     def daemon_reload(self) -> None: ...
+
+    @abstractmethod
+    def needs_daemon_reload(self, names: Sequence[str]) -> bool:
+        """Whether systemd holds an older definition of any of these units than their files."""
 
     @abstractmethod
     def enable(self, name: str) -> None: ...
@@ -218,8 +231,17 @@ class SystemdUnitInstaller(UnitInstaller):
     def remove(self, name: str) -> None:
         self._run(["rm", "-f", str(self.unit_dir / name)], f"remove {name}")
 
+    def reset_failed(self, name: str) -> None:
+        self._run(["systemctl", "reset-failed", name], f"reset-failed {name}")
+
     def daemon_reload(self) -> None:
         self._run(["systemctl", "daemon-reload"], "daemon-reload")
+
+    def needs_daemon_reload(self, names: Sequence[str]) -> bool:
+        result = self.observation.run(["systemctl", "show", "--property=NeedDaemonReload", *names])
+        if reason := observation_error(result):
+            raise HostCommandError(f"observe pending daemon-reload: {reason}")
+        return "NeedDaemonReload=yes" in result.stdout.splitlines()
 
     def enable(self, name: str) -> None:
         self._run(["systemctl", "enable", "--now", name], f"enable {name}")
@@ -542,9 +564,19 @@ def apply_host(
         except HostCommandError as exc:
             result.errors.append(str(exc))
 
-    if reload_needed:
+    installed = sorted(unchanged)
+    if not reload_needed and not result.errors and installed:
+        # An earlier run can have written these files and then failed to reload.
+        try:
+            result.owed_reload = units.needs_daemon_reload(installed)
+        except HostCommandError as exc:
+            result.errors.append(str(exc))
+
+    if reload_needed or result.owed_reload:
         try:
             units.daemon_reload()
+            if result.owed_reload:
+                result.applied.append("daemon-reload")
             _settle_units(changes, desired_by_id, packaged_by_name, units)
         except HostCommandError as exc:
             result.errors.append(str(exc))
@@ -575,6 +607,9 @@ def _apply_change(
             if _was_installable(owned):
                 units.disable(change.name)
             units.remove(change.name)
+            # Tidiness only: a unit that never failed may be unloaded already, which is an error here.
+            with contextlib.suppress(HostCommandError):
+                units.reset_failed(change.name)
             return True
         unit = packaged_by_name.get(change.name)
         if unit is None:

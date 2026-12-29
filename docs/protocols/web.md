@@ -20,11 +20,12 @@ the literal resolved address is bound. External access goes only through the gua
 ([below](#publishing-the-pipeline-the-guarded-front)). Pages call operations in-process, so there is no
 second internal HTTP surface.
 
-HTTP/1.1 requests accept at most 64 KiB of body (10 MiB on the PO image route) with one decimal
-`Content-Length`; `Transfer-Encoding` and ambiguous or malformed lengths are refused with 400, oversized
-bodies with
-413. Every framing or size refusal closes the connection and advertises `Connection: close`, so unread
-body bytes cannot become another request. Successfully read requests retain ordinary keep-alive.
+HTTP/1.1 requests accept at most 64 KiB of body (512 KiB on the PO message route, whose session page
+checks the size before sending, and 10 MiB on the PO image route) with one decimal
+`Content-Length`; `Transfer-Encoding`, ambiguous or malformed lengths and a body shorter than its
+declared length are refused with 400, oversized bodies with 413. Every framing or size refusal closes
+the connection and advertises `Connection: close`, so unread body bytes cannot become another request.
+Successfully read requests retain ordinary keep-alive.
 Pages use inline styles and system font fallbacks, with no external font or stylesheet requests.
 
 ### Routes
@@ -212,7 +213,8 @@ that page's `next_cursor`; the browser polls `/api/tasks/{ref}/events?cursor=...
 so a reload, second tab or reconnect resumes without re-running anything or skipping events. A cursor
 the installation will not honour is 400 (`validation`): watching stops with the reason, never reset.
 
-The request id in a POST is the client's and kept across a reload; `ops.run_start` / `ops.run_review`
+The request id in a POST is the client's and kept across a reload. A comment, move or close form keeps it
+together with the content it was sent with, so changed content gets a new id. `ops.run_start` / `ops.run_review`
 answer a repeat with the existing run, so a repeated POST raises no second head.
 
 ### What a card page says about a product run

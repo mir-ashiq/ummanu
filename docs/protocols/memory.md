@@ -34,9 +34,20 @@ refused with a permission error saying butler proposals await curator review. Ev
 and `operator` may use only a `source` of its own role, so a butler proposal stays butler-sourced through
 commit. An actor commits its own proposal; a `ummanu` or `operator` actor may commit anyone's.
 
+`curator memory-write` reuses a saved proposal only when the input file contents and write options
+match. A duplicate slug remains a validation error from the writer, with `same_content` indicating
+whether the prepared fact matches the stored bytes under the writer lock. Only a match lets the
+curator report `op: skip`. To replace a card, choose a new slug and pass `--supersedes OLD-ID`, or set
+`supersedes` in the fact file's frontmatter; the option overrides the key. A named fact that does not
+exist refuses the write.
+
 Writer operations require an actor and go through the journal protocol; direct edits bypass the audit
 trail. `reindex` changes only the derived index and must not overlap another index writer. Model and
 dimension come from instance configuration.
+
+The memory service checks for changes from the start of each successful indexing pass. A fact written
+during startup is picked up on the next poll. If the model or index cannot load, the service retries
+at the same interval without waiting for another write.
 
 Facts whose owner needs product-owner judgment use the `review:po` scope
 (`state/memory/facts/po-review`): a triage basket, not operational truth. Entries carry the
@@ -76,7 +87,10 @@ to a byte cursor; unversioned, stale, foreign, corrupt or cursor-only pending da
 rewritten or advanced. The watermark moves before the pending record is removed, so a record whose
 every cursor the watermark already holds is a settlement killed in between: the next harvest, precheck,
 advance or baseline with the same `batch_id` only removes it. A row-limited scan records the complete
-non-emitting or oversized records it classified, so noise prefixes cannot stall a source. An incomplete trailing JSONL record is
+non-emitting or oversized records it classified, so noise prefixes cannot stall a source. A complete
+line that is not a JSON object, or whose message is not an object, is skipped the same way, and
+`runs.jsonl` gets one `malformed-transcript` record with the file and the number of skipped lines; half
+of a split emoji becomes U+FFFD. An incomplete trailing JSONL record is
 source-local: that cursor stays at its last complete record while other safe records settle, and the
 partial source is reported and retried after its writer completes the row. Precheck takes the
 transaction nonblocking; contention returns the dedicated `102` defer result, which the gate answers
@@ -122,7 +136,7 @@ or credential. Output names only the selected project and cursor count.
 
 ### Memory read identity
 
-The Memory MCP endpoint requires FastMCP Bearer authentication. Before a head is opened, its launcher
+The Memory MCP endpoint requires Bearer authentication. Before a head is opened, its launcher
 writes a digest-only access grant bound to that exact `HeadRun` and puts the opaque bearer in the
 launched process, not in `runtime.env`. The service resolves the grant and rechecks the HeadRun
 heartbeat on every read. Missing, expired, malformed, foreign or stopped bindings return a typed
@@ -140,6 +154,8 @@ have no grant. A requested scope only narrows the set; search never retries wide
 An ordinary Claude or Codex session reaches the interactive identity through the installation-owned
 `ummanu-memory-po-bridge` stdio MCP server in its user configuration. The bridge creates a PO
 HeadRun, keeps the bearer inside the bridge process, and deletes its heartbeat and grant on exit.
+A grant lasts 12 hours; before a request the bridge extends its own once half of that has passed, so
+an open session keeps its access. A revoked grant is not extended.
 Dispatcher-launched Claude heads use `--strict-mcp-config`; Codex heads disable `po_memory` with a
 command-line override. Both get only the direct HTTP `memory` server and their launch-bound bearer.
 Client setup: [Operations](../OPERATIONS.md#memory-access-from-claude-and-codex).

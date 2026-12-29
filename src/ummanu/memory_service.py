@@ -20,7 +20,7 @@ from fastembed import TextEmbedding
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from ummanu.memory import DEFAULT_MODEL, access as memory_access, search_log
 from ummanu.memory.canon import (  # noqa: F401  # Service-level names of the canon parsing.
@@ -56,6 +56,7 @@ WATCH_INTERVAL = float(os.environ.get("MEMORY_WATCH_INTERVAL", "10"))
 
 _embedder = None
 _lock = threading.Lock()
+_query_lock = threading.Lock()  # one query inference at a time, see embed_query
 _reindex_lock = threading.Lock()
 _search_log_lock = threading.Lock()  # separate, so log I/O never waits on embedder or reindex
 _ready_event = threading.Event()
@@ -81,7 +82,14 @@ def embed_doc(text: str) -> np.ndarray:
 
 
 def embed_query(text: str) -> np.ndarray:
-    return _unit(next(iter(embedder().query_embed(text))))
+    """Embed one query at a time.
+
+    The MCP server runs each search in its own thread, and MEMORY_THREADS bounds only a single inference:
+    parallel ones would multiply its CPU use and the model's working memory.
+    """
+    model = embedder()
+    with _query_lock:
+        return _unit(next(iter(model.query_embed(text))))
 
 
 def db(path: str | Path | None = None) -> sqlite3.Connection:
@@ -162,21 +170,22 @@ def search_memory(
     scope = normalize_scope(scope)
     if scope is not None:
         allowed_scopes = frozenset({scope})
-    # sqlite-vec KNN can't push a join filter into MATCH, so with a scope we over-fetch and trim: fine for
-    # hundreds of facts.
-    fetch = max(k * 5, 25) if allowed_scopes is not None else k
+    # The scope is a condition on the vector table's rowid, which sqlite-vec applies before it picks the k
+    # nearest. A condition on the joined table would only trim them.
+    condition, scopes = "", sorted(allowed_scopes or ())
+    if allowed_scopes is not None:
+        placeholders = ",".join("?" for _ in scopes)
+        condition = f"AND v.rowid IN (SELECT id FROM memories WHERE scope IN ({placeholders})) "
     qvec = sqlite_vec.serialize_float32(embed_query(query).tolist())
     with _reindex_lock:  # a rebuild may be swapping tables
         conn = db()
         rows = conn.execute(
             "SELECT v.rowid, v.distance, m.text, m.scope, m.tags, m.source, m.created_at "
             "FROM vec_memories v JOIN memories m ON m.id = v.rowid "
-            "WHERE v.embedding MATCH ? AND k = ? ORDER BY v.distance",
-            (qvec, fetch),
+            f"WHERE v.embedding MATCH ? AND k = ? {condition}ORDER BY v.distance",
+            (qvec, k, *scopes),
         ).fetchall()
         conn.close()
-    if allowed_scopes is not None:
-        rows = [r for r in rows if r[3] in allowed_scopes][:k]
     # unit vectors → L2 distance d relates to cosine: cos = 1 - d^2/2
     return [
         {
@@ -225,7 +234,7 @@ def log_read(
 
 
 class MemoryTokenVerifier:
-    """FastMCP's standard Bearer-token verifier for launch-bound memory grants."""
+    """The MCP SDK's Bearer-token verifier for launch-bound memory grants."""
 
     async def verify_token(self, token: str) -> AccessToken | None:
         resolved = memory_access.resolve_token(token)
@@ -716,31 +725,24 @@ def bootstrap_index() -> int | None:
 
 
 def start_background_bootstrap() -> None:
-    def loop():
-        try:
-            n = bootstrap_index()
-            if n is not None:
-                print(
-                    f"memory-mcp ready: model={MODEL} dim={DIM} db={DB_PATH} port={PORT} "
-                    f"facts={n} canon={CANON} export={CANON_EXPORT} watch={WATCH_INTERVAL}s",
-                    flush=True,
-                )
-        finally:
-            start_canon_watcher()
-
-    threading.Thread(target=loop, name="bootstrap-index", daemon=True).start()
-
-
-def start_canon_watcher() -> None:
-    """Background thread: update the index whenever the canon changes on disk."""
+    """Reconcile on startup and poll from the last successful snapshot."""
 
     def loop():
-        last = canon_signature()
+        last = None
         while True:
-            time.sleep(WATCH_INTERVAL)
             try:
+                # A write during indexing must still count as a change on the next poll.
                 sig = canon_signature()
-                if sig != last:
+                if not search_ready():
+                    n = bootstrap_index()
+                    if n is not None:
+                        last = sig
+                        print(
+                            f"memory-mcp ready: model={MODEL} dim={DIM} db={DB_PATH} port={PORT} "
+                            f"facts={n} canon={CANON} export={CANON_EXPORT} watch={WATCH_INTERVAL}s",
+                            flush=True,
+                        )
+                elif sig != last:
                     result = update_index()
                     n = result["parity"]["indexed"]
                     mark_search_ready()
@@ -753,19 +755,20 @@ def start_canon_watcher() -> None:
                     )
             except Exception as e:  # noqa: BLE001 - Reconciliation failures must leave the watcher running.
                 print(f"memory-mcp: watcher error: {e}", flush=True)
+            time.sleep(WATCH_INTERVAL)
 
     threading.Thread(target=loop, name="canon-watcher", daemon=True).start()
 
 
-mcp = FastMCP(
+mcp = MCPServer(
     "memory",
-    host="127.0.0.1",
-    port=PORT,
     token_verifier=MemoryTokenVerifier(),
     auth=AuthSettings(
         issuer_url=f"http://127.0.0.1:{PORT}",
         resource_server_url=f"http://127.0.0.1:{PORT}/mcp",
         required_scopes=[],
+        # Grants are not OAuth tokens: MemoryTokenVerifier resolves them against this installation.
+        validate_token_resource=False,
     ),
 )
 
@@ -838,13 +841,18 @@ def memory_list(limit: int = 50) -> list:
     return rows
 
 
+def serve() -> None:
+    """Serve the tools on the loopback port until the process is stopped."""
+    mcp.run(transport="streamable-http", host="127.0.0.1", port=PORT)
+
+
 def main() -> None:
     print(
         f"ummanu memory MCP listening: port={PORT} db={DB_PATH} canon={CANON}; index warming in background",
         flush=True,
     )
     start_background_bootstrap()
-    mcp.run(transport="streamable-http")
+    serve()
 
 
 if __name__ == "__main__":

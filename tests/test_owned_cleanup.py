@@ -38,13 +38,13 @@ from ummanu.dispatch.cleanup import (
 )
 from ummanu.dispatch.host import CommandHostRuntime
 from ummanu.dispatch.observer import ObserverRecord
-from ummanu.dispatch.production import ProductionState, _reconcile_production
+from ummanu.dispatch.production import ProductionState, _reconcile_production, _workspace_conflicts
 from ummanu.dispatch.runtime import DispatcherRuntime
 from ummanu.dispatch.state import DispatcherRecord
 from ummanu.dispatch.types import HostError
 from ummanu.infra import git_worktree
 from ummanu.observer_root import observer_root_repo
-from ummanu.runtime.head import HeadRun, HeadSpec, StopInitiator, TaskRef
+from ummanu.runtime.head import HeadRun, HeadSpec, StopInitiator, TaskRef, sandbox
 from ummanu.runtime.head_runtimes import LOCAL_PTY_RUNTIME
 from ummanu.runtime.role_env import workspace_tool_cache_env
 
@@ -598,6 +598,117 @@ class OwnedCleanupTests(unittest.TestCase):
         self.assertIn(str(self.workspace), git(self.repo, "worktree", "list", "--porcelain"))
         return key
 
+    def cut_git_removal(self, *deleted: str) -> str:
+        """Git is stopped in the middle of its removal, after it deleted only these entries."""
+        for name in ("src/deep/module.py", "src/other.py"):
+            (self.workspace / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.workspace / name).write_text("tracked\n")
+        git(self.workspace, "add", "src")
+        git(self.workspace, "commit", "-qm", "nested files")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "pipeline/sample-1")
+        git(self.repo, "merge", "--ff-only", "pipeline/sample-1")
+        self.task["claim"]["worker"] = self.record.worker
+        key = self.request()
+
+        def interrupted(args, **kwargs):
+            if args[3:5] == ["worktree", "remove"]:
+                for name in deleted:
+                    (self.workspace / name).unlink()
+                raise KeyboardInterrupt("Git stopped in the middle of the removal")
+            return native(args, **kwargs)
+
+        native = subprocess.run
+        with mock.patch("ummanu.infra.git_worktree.subprocess.run", side_effect=interrupted), \
+                self.assertRaises(KeyboardInterrupt):
+            self.owner.replay_one(key)
+        self.assertTrue(self.owner.journal.load_intent(key)["progress"]["removal_started"])
+        return key
+
+    def test_a_removal_cut_in_the_middle_is_finished(self):
+        cases = (("file",), (".git",), (".git", "src/other.py"), ("file", ".gitignore", "src/deep/module.py"))
+        for index, deleted in enumerate(cases):
+            with self.subTest(deleted=deleted):
+                if index:
+                    self.setUp()
+                key = self.cut_git_removal(*deleted)
+                # A directory without files, which Git does not report.
+                (self.workspace / "src" / "empty").mkdir()
+                before = journal_bytes(self.owner.journal)
+                entry = self.entry(self.owner.inventory(project="sample"), key)
+                self.assertEqual(entry["outcome"], "eligible", entry["reason"])
+                self.assertEqual(journal_bytes(self.owner.journal), before)
+                result = CleanupOwner(self.runtime).replay_one(key)
+                self.assertEqual(result["status"], "completed", result["reason"])
+                self.assertFalse(self.workspace.exists())
+                self.assertNotIn(str(self.workspace), git(self.repo, "worktree", "list", "--porcelain"))
+
+    def test_a_cut_removal_never_deletes_a_changed_or_unknown_file(self):
+        for index, (deleted, status) in enumerate((("file", "preserved"), (".git", "pending"))):
+            for name in ("src/other.py", "notes.txt"):
+                with self.subTest(deleted=deleted, changed=name):
+                    if index or name == "notes.txt":
+                        self.setUp()
+                    key = self.cut_git_removal(deleted)
+                    (self.workspace / name).write_text("author work\n")
+                    result = self.owner.replay_one(key)
+                    self.assertEqual(result["status"], status, result["reason"])
+                    self.assertIn(name, result["reason"])
+                    self.assertEqual((self.workspace / name).read_text(), "author work\n")
+                    self.assertTrue((self.workspace / "src" / "deep" / "module.py").exists())
+
+    def test_a_cut_removal_accounts_for_ignored_and_flagged_files(self):
+        with self.subTest("ignored entry without .git"):
+            key = self.cut_git_removal(".git")
+            (self.workspace / "ignored").write_text("another directory's file\n")
+            result = self.owner.replay_one(key)
+            self.assertEqual(result["status"], "pending", result["reason"])
+            self.assertIn("!! ignored", result["reason"])
+            self.assertTrue((self.workspace / "ignored").exists())
+        with self.subTest("ignored entry with .git"):
+            self.setUp()
+            key = self.cut_git_removal("file")
+            (self.workspace / "ignored").write_text("build output\n")
+            entry = self.entry(self.owner.inventory(project="sample"), key)
+            (removal,) = [effect for effect in entry["effects"] if effect["effect"] == "remove-worktree"]
+            self.assertEqual(removal["ignored_entries"], 1)
+            self.assertEqual(self.owner.replay_one(key)["status"], "completed")
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            with self.subTest(flag):
+                self.setUp()
+                key = self.cut_git_removal("file")
+                git(self.workspace, "update-index", flag, "src/other.py")
+                (self.workspace / "src" / "other.py").write_text("author work\n")
+                result = self.owner.replay_one(key)
+                self.assertEqual(result["status"], "preserved", result["reason"])
+                self.assertIn("src/other.py", result["reason"])
+                self.assertEqual((self.workspace / "src" / "other.py").read_text(), "author work\n")
+
+    def test_a_file_that_appears_while_a_cut_removal_finishes_keeps_its_directory(self):
+        key = self.cut_git_removal(".git")
+        native = cleanup_module._prune_empty
+
+        def late(directory, disposal):
+            (self.workspace / "late.txt").write_text("author work\n")
+            native(directory, disposal)
+
+        with mock.patch.object(cleanup_module, "_prune_empty", side_effect=late):
+            result = self.owner.replay_one(key)
+        self.assertEqual(result["status"], "pending", result["reason"])
+        self.assertEqual((self.workspace / "late.txt").read_text(), "author work\n")
+        result = self.owner.replay_one(key)
+        self.assertEqual(result["status"], "pending", result["reason"])
+        self.assertIn("late.txt", result["reason"])
+        self.assertTrue((self.workspace / "late.txt").exists())
+
+    def test_a_replaced_directory_is_not_taken_for_a_cut_removal(self):
+        key = self.cut_git_removal(".git")
+        saved = self.workspace.with_name("retained")
+        self.workspace.rename(saved)
+        shutil.copytree(saved, self.workspace)
+        result = self.owner.replay_one(key)
+        self.assertEqual(result["status"], "pending", result["reason"])
+        self.assertTrue((self.workspace / "file").exists())
+
     def test_detached_unpublished_observer_commit_keeps_clean_checkout_and_notes(self):
         repo, path, observer = self.observer(committed=True)
         tip = git(path, "rev-parse", "HEAD")
@@ -952,6 +1063,38 @@ class OwnedCleanupTests(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", "refs/remotes/origin/main"), self.base)
         self.assertTrue(result["progress"]["claim_settled"])
 
+    def test_the_sandbox_directories_of_a_removed_workspace_go_with_it(self):
+        home, tmp = self.root / "home", self.root / "tmp"
+        tmp.mkdir()
+        with mock.patch.dict(os.environ, {"HOME": str(home)}), mock.patch.object(sandbox, "TMP_ROOT", tmp):
+            scratch = sandbox.private_tmp(self.workspace)
+            _tmp, claude_home = sandbox.workspace_state(self.workspace, home / sandbox.STATE_DIR)
+            sandbox.prepare_claude_home(claude_home, self.workspace, home=home, skills=[])
+            transcripts = next((home / ".claude" / "projects").iterdir())
+            (transcripts / "session.jsonl").write_text("{}\n")
+            other = sandbox.private_tmp(self.data)
+            cache = scratch / "cache"
+            cache.mkdir()
+            (cache / "module").write_text("x")
+            cache.chmod(0o555)
+            (scratch / "closed").mkdir(mode=0)
+            result = self.owner.cleanup(self.task, self.record, "done")
+        self.assertEqual(result["status"], "completed", result["reason"])
+        self.assertFalse(scratch.exists())
+        self.assertFalse(claude_home.exists())
+        self.assertTrue(other.is_dir())
+        self.assertTrue((transcripts / "session.jsonl").is_file())
+
+    def test_a_sandbox_directory_it_may_not_enter_does_not_hold_the_cleanup(self):
+        tmp = self.root / "tmp"
+        tmp.mkdir()
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}), mock.patch.object(sandbox, "TMP_ROOT", tmp):
+            parent = sandbox.private_tmp(self.workspace).parent
+            self.addCleanup(parent.chmod, 0o700)
+            parent.chmod(0)
+            result = self.owner.cleanup(self.task, self.record, "done")
+        self.assertEqual(result["status"], "completed", result["reason"])
+
     def test_archive_request_survives_absent_active_record(self):
         self.head()
         self.owner.remember(self.task, self.record)
@@ -1030,6 +1173,32 @@ class OwnedCleanupTests(unittest.TestCase):
                     git(self.workspace, "restore", "file")
                 else:
                     path.unlink()
+
+    def test_a_file_name_that_is_not_utf8_is_removed_or_preserved_by_name(self):
+        untracked = os.fsencode(self.workspace) + b"/caf\xe9"
+        Path(os.fsdecode(untracked)).write_text("author work")
+        key = self.request()
+        # The direct attempt and the automatic replay run Git through different child runners.
+        for attempt in (lambda: self.owner.replay_one(key), lambda: self.owner.replay(limit=1, allowance=30.0)):
+            attempt()
+            intent = self.owner.journal.load_intent(key)
+            self.assertEqual(intent["status"], "preserved", intent["reason"])
+            self.assertIn("?? caf\\xe9", intent["reason"])
+        os.unlink(untracked)
+        (self.repo / ".git" / "info").mkdir(exist_ok=True)
+        (self.repo / ".git" / "info" / "exclude").write_text("*.tmp\n")
+        Path(os.fsdecode(os.fsencode(self.workspace) + b"/caf\xe9.tmp")).write_text("scratch")
+        result = self.owner.replay_one(key)
+        self.assertEqual(result["status"], "completed", result["reason"])
+        self.assertFalse(self.workspace.exists())
+
+    def test_a_parent_directory_that_may_be_entered_but_not_listed_is_no_obstacle(self):
+        parent = self.workspace.parent
+        parent.chmod(0o311)
+        self.addCleanup(parent.chmod, 0o755)
+        result = self.owner.cleanup(self.task, self.record, "done")
+        self.assertEqual(result["status"], "completed", result["reason"])
+        self.assertFalse(self.workspace.exists())
 
     def test_untracked_generated_file_requires_exact_bytes(self):
         path = self.workspace / "generated.txt"
@@ -1117,6 +1286,13 @@ class OwnedCleanupTests(unittest.TestCase):
         self.assertFalse(self.workspace.exists())
         self.assertNotIn(str(self.workspace), git(self.repo, "worktree", "list", "--porcelain"))
         self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/heads/pipeline/"), "")
+        self.assertEqual(self.owner.journal.generated_digests(), {})
+
+    def test_digests_that_cannot_be_dropped_leave_the_cleanup_completed(self):
+        key = self.request()
+        with mock.patch.object(self.owner.journal, "forget_generated", side_effect=PermissionError("read-only")):
+            result = self.owner.replay_one(key)
+        self.assertEqual(result["status"], "completed", result["reason"])
 
     def test_retention_floor_survives_pipeline_generated_artifacts(self):
         """Each piece of real work still keeps the workspace, named in the reason."""
@@ -1177,12 +1353,113 @@ class OwnedCleanupTests(unittest.TestCase):
         self.assertFalse(self.workspace.exists())
         self.assertEqual(git(self.repo, "rev-parse", "pipeline/sample-1"), tip)
 
-    def test_changed_head_and_branch_ref_are_preserved(self):
+    def commit_after_a_refused_stop(self, *, publish: bool) -> tuple[str, str]:
+        """The worker survives its first stop and commits after the settlement recorded the tip."""
+        self.head()
         key = self.request()
-        (self.workspace / "file").write_text("changed")
-        git(self.workspace, "commit", "-am", "changed")
+        self.stop_failure = True
+        self.assertEqual(self.owner.replay_one(key)["status"], "pending")
+        (self.workspace / "file").write_text("late work")
+        git(self.workspace, "commit", "-am", "late work")
+        tip = git(self.workspace, "rev-parse", "HEAD")
+        if publish:
+            git(self.repo, "update-ref", "refs/remotes/origin/pipeline/sample-1", tip)
+        self.assertEqual(self.owner.replay_one(key)["status"], "pending")
+        self.assertEqual(self.owner.journal.load_intent(key)["identity"]["tip"], self.base)
+        self.stop_failure = False
+        return key, tip
+
+    def test_a_commit_made_before_the_stop_settles_at_the_new_tip(self):
+        key, tip = self.commit_after_a_refused_stop(publish=True)
+        git(self.repo, "merge", "--ff-only", "pipeline/sample-1")
         result = self.owner.replay_one(key)
-        self.assertEqual(result["status"], "pending")
+        self.assertEqual(result["status"], "completed", result["reason"])
+        self.assertEqual(self.owner.journal.load_intent(key)["identity"]["tip"], tip)
+        self.assertFalse(self.workspace.exists())
+        self.assertEqual(self.owner._unsettled_cards("sprint:1"), [])
+
+    def test_an_unpublished_commit_made_before_the_stop_is_preserved(self):
+        key, tip = self.commit_after_a_refused_stop(publish=False)
+        result = self.owner.replay_one(key)
+        self.assertEqual(result["status"], "preserved", result["reason"])
+        self.assertIn("unpublished commits", result["reason"])
+        self.assertTrue(result["progress"]["preservation_verified"])
+        self.assertTrue(self.workspace.exists())
+        self.assertEqual(git(self.repo, "rev-parse", "pipeline/sample-1"), tip)
+        self.assertEqual(self.owner._unsettled_cards("sprint:1"), [])
+
+    def test_a_branch_reset_off_an_unpublished_commit_keeps_the_workspace(self):
+        (self.workspace / "file").write_text("only here")
+        git(self.workspace, "commit", "-am", "only here")
+        recorded = git(self.workspace, "rev-parse", "HEAD")
+        key = self.request()
+        git(self.workspace, "reset", "--hard", self.base)
+        result = self.owner.replay_one(key)
+        self.assertEqual(result["status"], "preserved", result["reason"])
+        self.assertIn(recorded, result["reason"])
+        self.assertTrue(self.workspace.exists())
+        # Once a published ref holds that commit, the branch may leave it behind.
+        git(self.repo, "update-ref", "refs/remotes/origin/saved", recorded)
+        self.assertEqual(self.owner.replay_one(key)["status"], "completed")
+
+    def test_a_new_tip_never_excuses_another_change_of_the_workspace(self):
+        key, _tip = self.commit_after_a_refused_stop(publish=True)
+        with self.subTest("uncommitted work"):
+            (self.workspace / "file").write_text("not committed")
+            result = self.owner.replay_one(key)
+            self.assertEqual(result["status"], "preserved", result["reason"])
+            self.assertIn("dirty tracked or untracked work", result["reason"])
+            git(self.workspace, "checkout", "--", "file")
+        with self.subTest("another branch"):
+            git(self.workspace, "checkout", "--detach")
+            git(self.workspace, "commit", "--allow-empty", "-m", "detached")
+            git(self.repo, "update-ref", "refs/heads/pipeline/sample-1", self.base)
+            self.assertEqual(self.owner.replay_one(key)["status"], "pending")
+        self.assertTrue(self.workspace.exists())
+
+    def test_a_reviewed_replay_refuses_a_tip_the_manifest_did_not_name(self):
+        self.head()
+        key = self.request()
+
+        def commit(body):
+            (self.workspace / "file").write_text(body)
+            git(self.workspace, "commit", "-am", body)
+            git(self.repo, "update-ref", "refs/remotes/origin/pipeline/sample-1", "pipeline/sample-1")
+            return git(self.workspace, "rev-parse", "HEAD")
+
+        reviewed = commit("before the review")
+        before = journal_bytes(self.owner.journal)
+        entry = self.entry(self.owner.inventory(project="sample"), key)
+        (removal,) = [effect for effect in entry["effects"] if effect["effect"] == "remove-worktree"]
+        self.assertEqual(removal["identity"]["tip"], reviewed)
+        self.assertEqual(journal_bytes(self.owner.journal), before)
+
+        def stop(run, initiator):
+            commit("while the head stops")
+            return self.stop(run, initiator)
+
+        self.backend.stop = stop
+        (result,) = self.owner.replay_targets("sample", [(key, entry["digest"])])
+        self.assertEqual(result["status"], "pending", result["reason"])
+        self.assertIn("differs from the reviewed manifest", result["reason"])
+        self.assertTrue(self.workspace.exists())
+
+    def test_a_reviewed_replay_that_named_no_removal_removes_nothing(self):
+        self.head()
+        key = self.request()
+        (self.workspace / "file").write_text("dirty at the review")
+        entry = self.entry(self.owner.inventory(project="sample"), key)
+        self.assertEqual(entry["outcome"], "preserved", entry["reason"])
+
+        def stop(run, initiator):
+            git(self.workspace, "commit", "-am", "published while the head stops")
+            git(self.repo, "update-ref", "refs/remotes/origin/pipeline/sample-1", "pipeline/sample-1")
+            return self.stop(run, initiator)
+
+        self.backend.stop = stop
+        (result,) = self.owner.replay_targets("sample", [(key, entry["digest"])])
+        self.assertEqual(result["status"], "pending", result["reason"])
+        self.assertIn("differs from the reviewed manifest", result["reason"])
         self.assertTrue(self.workspace.exists())
 
     def test_foreign_claim_and_replacement_precede_every_effect(self):
@@ -1552,6 +1829,7 @@ class OwnedCleanupTests(unittest.TestCase):
         self.runtime.cleanup = self.owner
         self.runtime.production_state = SimpleNamespace()
         self.runtime.po = SimpleNamespace()
+        self.runtime.head_health = SimpleNamespace()
         probe = _probe_runtime(self.runtime)
         with self.assertRaises(ProbeAbort):
             probe.cleanup.replay()
@@ -1667,6 +1945,217 @@ class OwnedCleanupTests(unittest.TestCase):
         self.assertEqual(records, {})
         self.assertFalse(self.workspace.exists())
         self.assertEqual(self.owner.journal.summary()[0]["status"], "completed")
+
+    def real_host_runtime(self):
+        """This owner behind a real-mode host whose head stops the fixture answers."""
+        host = CommandHostRuntime(
+            self.catalog, self.data, mode="real",
+            production_runtime=registered_production_runtime(self.root),
+        )
+        self.runtime.host = host
+        self.runtime.cleanup = self.owner
+        host.cleanup_owner = self.owner
+        patch = mock.patch.object(host, "head_runtime_for", return_value=self.backend)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def second_card(self):
+        """A healthy active card beside sample-1, with its own worktree."""
+        ref, worker = "sample-2", "sample-2-worker"
+        workspace = self.workspace.with_name(worker)
+        git(self.repo, "worktree", "add", "-b", "pipeline/" + ref, str(workspace), "main")
+        self.tasks[ref] = {**copy.deepcopy(self.task), "id": "task-2", "ref": ref, "state": "in_progress"}
+        return ref, replace(self.record, worker=worker, workspace=str(workspace))
+
+    def recreate_worktree(self):
+        """The same path and branch, removed and added again by hand."""
+        git(self.repo, "worktree", "remove", "--force", str(self.workspace))
+        (self.root / "takes-the-freed-inode").mkdir()
+        git(self.repo, "worktree", "add", str(self.workspace), "pipeline/sample-1")
+
+    def test_a_recreated_worktree_holds_back_only_its_own_cleanup(self):
+        self.real_host_runtime()
+        self.head(generation="")
+        self.task["state"] = "in_progress"
+        healthy, other = self.second_card()
+        records = {self.task["ref"]: self.record, healthy: other}
+        self.flush(records)
+        key = self.owner._remembered[self.task["ref"]]["key"]
+        recorded = self.owner.journal.intent(key)["identity"]
+        self.recreate_worktree()
+
+        other.state = "advanced"
+        later = replace(HeadRun.from_json(self.record.worker_head_run), run_id="run-later")
+        self.record.worker_head_run = later.to_json()
+        self.flush(records)
+
+        saved = json.loads((self.data / "dispatcher" / "production-state.json").read_text())["records"]
+        self.assertEqual(saved[healthy]["state"], "advanced")
+        intent = self.owner.journal.intent(key)
+        self.assertEqual(intent["identity"], recorded)
+        self.assertEqual({head["run_id"] for head in intent["heads"]}, {"run-worker", "run-later"})
+        [conflict] = _workspace_conflicts(self.runtime, records)
+        self.assertEqual((conflict["status"], conflict["ref"]), ("degraded", self.task["ref"]))
+        self.assertIn(str(self.workspace), conflict["reason"])
+        self.assertIn("inode", conflict["reason"])
+        stored = journal_bytes(self.owner.journal)
+        self.flush(records)
+        self.assertEqual(journal_bytes(self.owner.journal), stored)
+
+        # Blocked: its heads stop and the record goes, but the checkout nobody recorded stays.
+        (self.workspace / "file").write_text("new work\n")
+        self.task["state"] = "blocked"
+        outcomes = _reconcile_production(self.runtime, records, {}, {healthy})
+        self.assertEqual([row["action"] for row in outcomes if "action" in row], ["record-removed"])
+        self.assertEqual(set(records), {healthy})
+        self.assertEqual({run for run, _ in self.stops}, {"run-worker", "run-later"})
+        self.assertEqual((self.workspace / "file").read_text(), "new work\n")
+        self.assertEqual(self.owner.journal.intent(key)["status"], "pending")
+        # Ready again: the next attempt records the checkout that is there now.
+        self.assertEqual(self.owner.journal.admission_refusal(self.task["ref"]), "")
+        self.task["state"] = "in_progress"
+        successor = replace(self.record, attempt_id="attempt-2")
+        successor.worker_head_run = replace(later, run_id="run-2").to_json()
+        self.flush({self.task["ref"]: successor})
+        self.assertEqual(_workspace_conflicts(self.runtime, {self.task["ref"]: successor}), [])
+        # The old obligation ends with the handoff, so it holds back no observer closeout.
+        handed = self.owner.replay_one(key)
+        self.assertEqual(handed["progress"].get("terminal", {}).get("kind"), "attempt-replaced", handed["reason"])
+        self.assertEqual((self.workspace / "file").read_text(), "new work\n")
+
+    def test_a_finished_card_names_the_checkout_that_holds_its_cleanup(self):
+        self.real_host_runtime()
+        self.head(generation="")
+        self.task["state"] = "in_progress"
+        records = {self.task["ref"]: self.record}
+        self.flush(records)
+        self.recreate_worktree()
+        self.flush(records)
+        self.task["state"] = "done"
+        _reconcile_production(self.runtime, records, {}, set())
+        key = self.owner.journal.summary()[0]["id"]
+        held = self.owner.journal.intent(key)
+        self.assertEqual(held["status"], "pending")
+        self.assertIn(f"another checkout stands at {self.workspace}", held["reason"])
+        git(self.repo, "worktree", "remove", str(self.workspace))
+        ended = self.owner.replay_one(key)
+        self.assertEqual(ended["progress"].get("terminal", {}).get("kind"), "workspace-disappeared", ended["reason"])
+
+    def conflicted(self):
+        """The active card, its worktree cut again by hand and that conflict journaled."""
+        self.real_host_runtime()
+        self.head(generation="")
+        self.task["state"] = "in_progress"
+        records = {self.task["ref"]: self.record}
+        self.flush(records)
+        self.recreate_worktree()
+        self.flush(records)
+        return records, self.owner._remembered[self.task["ref"]]["key"]
+
+    def successor(self):
+        """The next attempt of the same card, live in the checkout that is there now."""
+        run = replace(HeadRun.from_json(self.record.worker_head_run), run_id="run-2")
+        return replace(self.record, attempt_id="attempt-2", worker_head_run=run.to_json())
+
+    def test_a_tip_rewritten_in_the_new_checkout_is_the_one_a_finished_card_proves(self):
+        records, key = self.conflicted()
+        for message in ("first", "rewritten"):
+            git(self.workspace, "reset", "--hard", self.base)
+            git(self.workspace, "commit", "--allow-empty", "-m", message)
+            self.flush(records)
+        tip = git(self.workspace, "rev-parse", "HEAD")
+        git(self.repo, "update-ref", "refs/remotes/origin/pipeline/sample-1", tip)
+        self.task["state"] = "done"
+        _reconcile_production(self.runtime, records, {}, set())
+        git(self.repo, "worktree", "remove", str(self.workspace))
+        ended = self.owner.replay_one(key)
+        self.assertEqual(ended["progress"].get("terminal", {}).get("kind"), "workspace-disappeared", ended["reason"])
+        self.assertEqual(ended["identity"]["tip"], tip)
+
+    def test_an_attempt_whose_successor_already_finished_holds_no_closeout(self):
+        records, key = self.conflicted()
+        git(self.workspace, "commit", "--allow-empty", "-m", "unpublished")
+        self.flush(records)
+        self.task["state"] = "blocked"
+        _reconcile_production(self.runtime, records, {}, set())
+        self.task["state"] = "in_progress"
+        # The claim of attempt 2 rebased the branch, and it landed before attempt 1 was retried.
+        git(self.workspace, "commit", "--amend", "--allow-empty", "-m", "rebased")
+        tip = git(self.workspace, "rev-parse", "HEAD")
+        for ref in ("refs/remotes/origin/pipeline/sample-1", "refs/remotes/origin/main", "refs/heads/main"):
+            git(self.repo, "update-ref", ref, tip)
+        git(self.repo, "reset", "--hard")
+        records = {self.task["ref"]: self.successor()}
+        self.flush(records)
+        self.task["state"] = "done"
+        _reconcile_production(self.runtime, records, {}, set())
+        self.assertFalse(self.workspace.exists())
+        self.state({})
+        self.owner.replay_one(key)
+        self.assertEqual(self.owner._unsettled_cards("sprint:1"), [], self.owner.journal.intent(key)["reason"])
+
+    def test_a_conflict_that_went_away_while_blocked_still_hands_off(self):
+        records, key = self.conflicted()
+        self.task["state"] = "blocked"
+        _reconcile_production(self.runtime, records, {}, set())
+        # As after a second reboot: the checkout has its first identity again.
+        stored = self.owner.journal.load_intent(key)
+        first, second = stored["identity"], stored["identity_conflict"]["identity"]
+        stored["identity"], stored["identity_conflict"]["identity"] = second, first
+        self.owner.journal.save({"intents": {key: stored}})
+        self.task["state"] = "in_progress"
+        self.flush({self.task["ref"]: self.successor()})
+        handed = self.owner.replay_one(key)
+        self.assertEqual(handed["progress"].get("terminal", {}).get("kind"), "attempt-replaced", handed["reason"])
+
+    def test_a_replay_never_moves_the_tip_back_to_the_conflicting_checkout(self):
+        records, key = self.conflicted()
+        self.task["state"] = "blocked"
+        _reconcile_production(self.runtime, records, {}, set())
+        stored = self.owner.journal.load_intent(key)
+        # As after a second reboot: the checkout has its first identity again, and a new unpublished commit.
+        git(self.workspace, "commit", "--allow-empty", "-m", "published")
+        published = git(self.workspace, "rev-parse", "HEAD")
+        git(self.repo, "update-ref", "refs/remotes/origin/pipeline/sample-1", published)
+        first, second = stored["identity"], stored["identity_conflict"]["identity"]
+        stored["identity"], stored["identity_conflict"]["identity"] = second, {**first, "tip": published}
+        self.owner.journal.save({"intents": {key: stored}})
+        git(self.workspace, "commit", "--allow-empty", "-m", "unpublished")
+        tip = git(self.workspace, "rev-parse", "HEAD")
+        self.assertEqual(self.owner.replay_one(key)["identity"]["tip"], tip)
+        git(self.workspace, "reset", "--hard", published)
+        kept = self.owner.replay_one(key)
+        self.assertEqual(kept["status"], "preserved", kept["reason"])
+        self.assertIn("branch moved off unpublished commit " + tip, kept["reason"])
+        self.assertTrue(self.workspace.is_dir())
+
+    def test_a_checkout_removed_during_the_flush_refuses_no_save(self):
+        self.head()
+        for error in (FileNotFoundError("gone"), subprocess.TimeoutExpired("git", 30)):
+            with self.subTest(error=error), mock.patch.object(cleanup_module, "_identity", side_effect=error):
+                self.record.handle = str(error)
+                self.flush()
+                saved = json.loads((self.data / "dispatcher" / "production-state.json").read_text())
+                self.assertEqual(saved["records"][self.task["ref"]]["handle"], str(error))
+
+    def test_one_failed_cleanup_does_not_end_the_reconciliation_of_the_others(self):
+        self.real_host_runtime()
+        healthy, other = self.second_card()
+        self.tasks[healthy]["state"] = "done"
+        records = {self.task["ref"]: self.record, healthy: other}
+        cleanup = self.owner.cleanup
+
+        def broken(task, record, disposition):
+            if task["ref"] == self.task["ref"]:
+                raise HostError("cleanup evidence unreadable")
+            return cleanup(task, record, disposition)
+
+        with mock.patch.object(self.owner, "cleanup", side_effect=broken):
+            outcomes = _reconcile_production(self.runtime, records, {}, set())
+        failed = [row for row in outcomes if row["status"] == "degraded"]
+        self.assertEqual([(row["ref"], row["action"]) for row in failed], [(self.task["ref"], "cleanup-failed")])
+        self.assertIn("cleanup evidence unreadable", failed[0]["reason"])
+        self.assertEqual(set(records), {self.task["ref"]})
 
     def test_recording_host_uses_inactive_head_lifecycle_without_claiming_git_ownership(self):
         host = FakeHost(self.data / "recording-workspaces")
@@ -3597,6 +4086,8 @@ class OwnedCleanupTests(unittest.TestCase):
         report.mkdir()
         (report / "report.md").write_text("# Findings\n")
         (report / "issues.json").write_text("[]\n")
+        for name in (b"caf\xe9.png", b"caf\xe9.md"):
+            Path(os.fsdecode(os.fsencode(report) + b"/" + name)).write_text("notes\n")
         with (self.repo / ".git" / "info" / "exclude").open("a") as exclude:
             exclude.write("/.ummanu-report/\n")
         _stage_research_report(report, archive)
@@ -4081,7 +4572,12 @@ class OwnedCleanupTests(unittest.TestCase):
 
         def changed_head():
             git(self.workspace, "commit", "--quiet", "--allow-empty", "-m", "moved HEAD")
-            return lambda: git(self.workspace, "reset", "--quiet", "--soft", self.base)
+
+            def restore():
+                # The commit the cleanup took over stays published when the branch leaves it.
+                git(self.repo, "update-ref", "refs/remotes/origin/moved", "pipeline/sample-1")
+                git(self.workspace, "reset", "--quiet", "--soft", self.base)
+            return restore
 
         def changed_admin():
             admin = Path(self.owner.journal.intent(key)["identity"]["admin"])
@@ -4094,7 +4590,7 @@ class OwnedCleanupTests(unittest.TestCase):
             return lambda: self.task.update(state="done")
 
         cases = (("foreign claim", foreign_claim, "pending"), ("live head", live_head, "pending"),
-                 ("changed HEAD", changed_head, "pending"), ("changed admin", changed_admin, "pending"),
+                 ("changed HEAD", changed_head, "preserved"), ("changed admin", changed_admin, "pending"),
                  ("active card", active, "pending"))
         for named, introduce, status in cases:
             with self.subTest(named=named):

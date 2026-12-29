@@ -64,8 +64,11 @@ class ObserverDelivery:
     held_since: float = 0.0
     deadline: float = 0.0
     attempts: int = 0
-    # Heads replaced for refusing this batch's wakes; only an acknowledgement clears it.
+    # Heads replaced for refusing this batch's wakes or for standing still over it; only an acknowledgement
+    # clears it.
     replacements: int = 0
+    # The run of the last head counted there for standing still.
+    replaced_run_id: str = ""
     next_at: float = 0.0
     reason: str = ""
     # Cumulative observer-wake evidence is distinct from per-batch retries and card-head counters.
@@ -106,6 +109,7 @@ class ObserverDelivery:
             "last_failure_at": self.last_failure_at,
             "last_failure_method": self.last_failure_method,
             "last_evidence": dict(self.last_evidence),
+            **({"replaced_run_id": self.replaced_run_id} if self.replaced_run_id else {}),
         }
 
     @classmethod
@@ -132,6 +136,7 @@ class ObserverDelivery:
             deadline=_float(payload.get("deadline")),
             attempts=_int(payload.get("attempts")),
             replacements=_int(payload.get("replacements")),
+            replaced_run_id=str(payload.get("replaced_run_id") or ""),
             next_at=_float(payload.get("next_at")),
             reason=str(payload.get("reason") or ""),
             wake_attempts=_int(payload.get("wake_attempts")),
@@ -200,11 +205,16 @@ class ObserverRecord:
     retired_wake_liveness: dict[str, Any] = field(default_factory=dict)
     # The fallback profile actually running; empty when the declared `head` itself runs.
     fallback_head: str = ""
+    # The provider refusal already recorded on its resource, as `run_id`, `at` and the resource's `until`. A
+    # refused head can outlive its refusal for many ticks, and each one reads the same last turn.
+    recorded_refusal: dict[str, Any] = field(default_factory=dict)
 
     def to_json(self) -> dict[str, Any]:
         value = self._json()
         if self.fallback_head:
             value["fallback_head"] = self.fallback_head
+        if self.recorded_refusal:
+            value["recorded_refusal"] = dict(self.recorded_refusal)
         return value
 
     def _json(self) -> dict[str, Any]:
@@ -287,6 +297,9 @@ class ObserverRecord:
                 else {}
             ),
             fallback_head=str(payload.get("fallback_head") or ""),
+            recorded_refusal=(
+                dict(payload["recorded_refusal"]) if isinstance(payload.get("recorded_refusal"), dict) else {}
+            ),
         )
 
 

@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 from ummanu.board import schema_gate
+from ummanu.dispatch.ownership import LockWaitExpired, board_transaction
 from ummanu.kernel.errors import TaskError
 
 #: The most connections one client holds open at once (§5.6). The web serves each request on its own
@@ -116,6 +117,8 @@ class _ThreadState(threading.local):
     staged: dict[str, dict[int, dict[str, Any]]] | None = None
     #: Lanes this thread's open transaction added, merged into the shared table on commit.
     lanes_added: list[str] | None = None
+    #: What to run once this thread's open transaction has committed, or None outside one.
+    on_commit: list[Callable[[], None]] | None = None
     #: A caller's deadline (`within`): seconds left of it, and the refusal raised once none is left.
     remaining: Callable[[], float] | None = None
     refuse: Callable[[str], BaseException] | None = None
@@ -472,8 +475,22 @@ class SqlConnectionMixin:
             try:
                 with self._transaction():
                     yield
+            except LockWaitExpired as exc:
+                if self._depth:
+                    raise  # the outermost transaction rolls back and answers.
+                raise TaskError("backend_unavailable", str(exc), 1) from None
             finally:
                 self._transaction_lock.release()
+
+    def after_commit(self, work: Callable[[], None]) -> None:
+        """Run `work` once this thread's open transaction has committed, at once without one.
+
+        A rollback drops it.
+        """
+        if self._local.on_commit is None:
+            work()
+        else:
+            self._local.on_commit.append(work)
 
     @contextlib.contextmanager
     def _transaction(self) -> Iterator[None]:
@@ -494,6 +511,10 @@ class SqlConnectionMixin:
         if self._connection is not None and _unusable(self._connection):
             self._discard()
         self._depth = 1
+        # Ends before the after-commit work, whose waits can no longer roll anything back.
+        marked = contextlib.ExitStack()
+        marked.enter_context(board_transaction())
+        self._local.on_commit = []
         suspect = False
         try:
             yield
@@ -535,10 +556,14 @@ class SqlConnectionMixin:
                 self._add_shared_lane(name)
         finally:
             self._depth = 0
+            marked.close()
+            committed_work, self._local.on_commit = self._local.on_commit, None
             self._local.staged = self._local.lanes_added = None
             # Nothing may reuse a connection that died or whose rollback failed (§5.6).
             if self._connection is not None and (suspect or _unusable(self._connection)):
                 self._discard()
+        for work in committed_work:
+            work()
 
     def _commit_unless_nested(self) -> None:
         if not self._depth:

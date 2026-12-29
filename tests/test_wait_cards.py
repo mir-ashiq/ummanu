@@ -50,6 +50,7 @@ from ummanu.dispatch.production import (
     _budget_event_type,
     _probe_runtime,
     _production_claim_ready,
+    production_adopt_attempt_id,
 )
 from ummanu.dispatch.runtime import DispatcherRuntime
 from ummanu.dispatch.state import new_attempt_id
@@ -793,7 +794,13 @@ class ClaimTests(DispatcherCase):
 
     def test_the_probe_aborts_before_a_wait_state_write(self) -> None:
         probe = _probe_runtime(
-            SimpleNamespace(writer=object(), host=object(), production_state=object(), po=object())
+            SimpleNamespace(
+                writer=mock.Mock(),
+                host=object(),
+                head_health=object(),
+                production_state=object(),
+                po=object(),
+            )
         )
         with self.assertRaises(ProbeAbort):
             probe.writer.record_wait_state(role="dispatcher", actor="d", reference=WAIT, state="{}")
@@ -875,6 +882,38 @@ class TargetReachedTests(DispatcherCase):
         self.clock.at(minutes=30)
         self.assertEqual(self.tick()["action"], "wait-target-reached")
         self.assertEqual(self.board.wait_state().result["summary"], "the time 2026-09-27T12:30:00Z arrived")
+
+    def test_a_state_the_card_only_passed_through_counts_from_the_creation_of_the_wait(self) -> None:
+        self.arrange(
+            spec(card="ummanu-7", states="blocked,done"), plain_doc("ummanu-7", state="validate")
+        )
+        self.board.transition("ummanu-7", "blocked", "2026-09-27T11:50:00Z")
+        self.board.transition("ummanu-7", "validate", "2026-09-27T11:55:00Z")
+        self.assertEqual(self.claim()["action"], "wait-waiting")
+        self.board.transition("ummanu-7", "blocked", "2026-09-27T12:10:00Z")
+        self.board.transition("ummanu-7", "ready", "2026-09-27T12:10:20Z")
+        self.board.transition("ummanu-7", "blocked", "2026-09-27T12:20:00Z")
+        self.board.transition("ummanu-7", "ready", "2026-09-27T12:20:20Z")
+        self.assertEqual(self.tick()["action"], "wait-target-reached")
+        result = self.board.wait_state().result
+        self.assertEqual(
+            result["fact"], {"ref": "ummanu-7", "state": "blocked", "entered_at": "2026-09-27T12:10:00Z"}
+        )
+        self.assertEqual(result["summary"], "ummanu-7 reached blocked at 2026-09-27T12:10:00Z and is now ready")
+
+    def test_a_result_names_the_column_a_card_moved_on_to_and_an_unreadable_audit_is_an_error(self) -> None:
+        self.arrange(
+            spec(card="ummanu-7", states="blocked,done"), plain_doc("ummanu-7", state="validate")
+        )
+        self.claim()
+        self.board.transition("ummanu-7", "blocked", "2026-09-27T12:10:00Z")
+        self.board.transition("ummanu-7", "ready", "2026-09-27T12:10:20Z")
+        with mock.patch.object(self.board, "events", side_effect=TaskError("backend_unavailable", "down", 1)):
+            self.assertEqual(self.tick()["action"], "wait-waiting")
+        self.assertIn("audit of card ummanu-7 could not be read", self.board.wait_state().error)
+        self.board.transition("ummanu-7", "done", "2026-09-27T12:15:00Z")
+        self.tick()
+        self.assertTrue(self.board.wait_state().result["summary"].endswith("and is now done"))
 
     def test_the_first_terminal_fact_stands(self) -> None:
         self.arrange(
@@ -1108,6 +1147,52 @@ class OtherOutcomeTests(DispatcherCase):
         self.tick()
         self.assertDeliveredEverywhere(DEADLINE_PASSED)
         self.assertIn("last observation: run", self.board.wait_state().result["summary"])
+
+    def test_reclaiming_a_blocked_wait_moves_it_again_without_redelivering(self) -> None:
+        self.arrange_all(
+            spec(returns=self.RETURNS), github=ReadOnlyGitHub(("http", "gh: Not Found (HTTP 404)"))
+        )
+        first = self.claim()
+        self.assertDeliveredEverywhere(SOURCE_UNREACHABLE)
+        frozen = self.board.wait_state()
+        self.board.transition(WAIT, "ready", "2026-09-27T13:00:00Z")
+
+        again = advance_wait_card(
+            self.runtime(), self.board.show(WAIT), self.records, self.payload, first["attempt_id"]
+        )
+
+        self.assertNotEqual(again["attempt_id"], first["attempt_id"])
+        self.assertEqual(self.board.show(WAIT)["state"], "blocked")
+        self.assertEqual([move["to"] for move in self.board.moves(WAIT)], ["blocked", "blocked"])
+        self.assertEqual(self.board.wait_state(), frozen)
+        self.assertEqual(len(self.github.calls), 1)
+        self.assertEqual(len(self.po.submits), 1)
+        self.assertEqual(len(self.board.moves(DEPENDENT)), 1)
+
+    def test_a_later_tick_finishes_the_current_claim_after_an_interrupted_reclaim(self) -> None:
+        self.arrange_all(spec(returns=self.RETURNS, deadline="30m"))
+        self.assertEqual(self.claim()["action"], "wait-waiting")
+        self.clock.at(minutes=30)
+        adopted = production_adopt_attempt_id(WAIT)
+        advance_wait_card(self.runtime(), self.board.show(WAIT), {}, {}, adopted)
+        self.assertDeliveredEverywhere(DEADLINE_PASSED)
+        frozen = self.board.wait_state()
+
+        self.board.transition(WAIT, "ready", "2026-09-27T13:00:00Z")
+        with (
+            mock.patch.object(self.board, "move", side_effect=SimulatedCrash) as interrupted,
+            self.assertRaises(SimulatedCrash),
+        ):
+            self.claim()
+        self.assertEqual(self.board.show(WAIT)["state"], "in_progress")
+
+        advance_wait_card(self.runtime(), self.board.show(WAIT), {}, {}, adopted)
+        self.assertEqual(self.board.show(WAIT)["state"], "blocked")
+        self.assertEqual([move["to"] for move in self.board.moves(WAIT)], ["blocked", "blocked"])
+        self.assertEqual(self.board.moves(WAIT)[-1]["request_id"], interrupted.call_args.kwargs["request_id"])
+        self.assertEqual(self.board.wait_state(), frozen)
+        self.assertEqual(len(self.po.submits), 1)
+        self.assertEqual(len(self.board.moves(DEPENDENT)), 1)
 
     def test_a_definitive_404_is_source_unreachable_at_once(self) -> None:
         self.arrange_all(

@@ -1,11 +1,12 @@
 """Opening the secret store on a recovered installation.
 
 A recovered live root holds the catalog and the sealed values but never the installation key. This module
-turns them plus a recovery phrase back into readable secrets and the env files the catalog names. Two
+turns them plus a recovery phrase back into readable secrets and the env files the catalog names. Three
 failures are reported apart:
 
     locked   the ciphertext is here, the key is not; a phrase reopens it
     missing  the catalog names a secret whose envelope is not here
+    damaged  the envelope is here and the key does not open it; the entry carries the reason
 
 Only ids and open catalog metadata leave this module, never a value. A target file whose secrets are not
 all readable is not written at all: half an env file starts a component with a plausible but wrong
@@ -22,9 +23,12 @@ from ummanu.secret_store import (
     MaterializeResult,
     RecoveryPhraseError,
     SecretStoreStateError,
+    catalog_path,
+    damaged_values,
     is_initialized,
     list_secrets,
     load_installation_key,
+    lost_store_files,
     materialize_path,
     materialize_secrets,
     restore_installation_key,
@@ -42,12 +46,20 @@ class SecretRecovery:
     materialized: tuple[MaterializeResult, ...] = ()
     locked: tuple[dict[str, Any], ...] = ()
     missing: tuple[dict[str, Any], ...] = ()
+    damaged: tuple[dict[str, Any], ...] = ()
     withheld: tuple[Path, ...] = ()
+    #: The files a half-lost store lacks; without them no phrase opens it.
+    lost_files: tuple[str, ...] = ()
 
     @property
     def complete(self) -> bool:
         """Every catalogued secret is open and written where it belongs."""
-        return self.store_present and self.unlocked and not self.locked and not self.missing
+        return self.store_present and self.unlocked and not self.unreadable
+
+    @property
+    def unreadable(self) -> tuple[dict[str, Any], ...]:
+        """Every secret that did not come back, whatever the reason."""
+        return (*self.locked, *self.missing, *self.damaged)
 
     @property
     def changed(self) -> bool:
@@ -56,6 +68,11 @@ class SecretRecovery:
     def summary(self) -> str:
         if not self.store_present:
             return "no secret store in the instance repo"
+        if self.lost_files:
+            return (
+                f"secret store is incomplete: {', '.join(self.lost_files)} missing while other parts of it "
+                "remain, so no secret can be opened; put the missing files back and rerun"
+            )
         if not self.unlocked:
             return (
                 f"store is locked: {len(self.locked)} secret(s) locked, "
@@ -66,6 +83,8 @@ class SecretRecovery:
         ]
         if self.missing:
             parts.append(f"{len(self.missing)} secret(s) missing from the repo")
+        if self.damaged:
+            parts.append(f"{len(self.damaged)} secret(s) damaged and not readable")
         if self.withheld:
             parts.append("not written: " + ", ".join(str(path) for path in sorted(self.withheld)))
         return "; ".join(parts)
@@ -87,17 +106,24 @@ class SecretRecovery:
             ],
             "locked": [dict(entry) for entry in self.locked],
             "missing": [dict(entry) for entry in self.missing],
+            "damaged": [dict(entry) for entry in self.damaged],
             "withheld": [str(path) for path in sorted(self.withheld)],
+            "lost_files": list(self.lost_files),
         }
 
     def render(self) -> list[str]:
         """The operator-facing report: identifiers and where they belong."""
         lines: list[str] = []
-        for name, entries in (("locked", self.locked), ("missing", self.missing)):
+        for name, entries in (
+            ("locked", self.locked),
+            ("missing", self.missing),
+            ("damaged", self.damaged),
+        ):
             for entry in entries:
                 where = entry.get("path") or entry.get("target") or "-"
                 variable = entry.get("environment") or "-"
-                lines.append(f"  {name:8} {entry['id']}  {variable}  {where}")
+                reason = f"  ({entry['reason']})" if entry.get("reason") else ""
+                lines.append(f"  {name:8} {entry['id']}  {variable}  {where}{reason}")
         for path in sorted(self.withheld):
             lines.append(f"  withheld {path}: not every secret in this file is readable")
         return lines
@@ -112,25 +138,35 @@ def recover_secrets(
     writes neither the key file nor any env file.
     """
     instance_dir = Path(instance_dir)
-    if not is_initialized(instance_dir):
+    lost = lost_store_files(instance_dir)
+    if not lost and not is_initialized(instance_dir):
         return SecretRecovery(store_present=False, unlocked=False)
 
-    entries = [dict(entry) for entry in list_secrets(instance_dir)]
+    catalogued = not lost or catalog_path(instance_dir).exists()
+    entries = [dict(entry) for entry in list_secrets(instance_dir)] if catalogued else []
     missing = tuple(
         _describe(instance_dir, entry)
         for entry in entries
         if not value_path(instance_dir, entry["id"]).is_file()
     )
-    if not _unlock(instance_dir, phrase, dry_run=dry_run):
+    key = None if lost else _unlock(instance_dir, phrase, dry_run=dry_run)
+    if key is None:
         stored = {record["id"] for record in missing}
         return SecretRecovery(
             store_present=True,
             unlocked=False,
             locked=tuple(_describe(instance_dir, entry) for entry in entries if entry["id"] not in stored),
             missing=missing,
+            lost_files=lost,
         )
 
-    complete, withheld = _writable_targets(instance_dir, entries, missing)
+    unopened = damaged_values(instance_dir, key)
+    damaged = tuple(
+        {**_describe(instance_dir, entry), "reason": unopened[entry["id"]]}
+        for entry in entries
+        if entry["id"] in unopened
+    )
+    complete, withheld = _writable_targets(instance_dir, entries, (*missing, *damaged))
     materialized = ()
     if complete and not dry_run:
         materialized = materialize_secrets(instance_dir, paths=complete)
@@ -139,40 +175,40 @@ def recover_secrets(
         unlocked=True,
         materialized=materialized,
         missing=missing,
+        damaged=damaged,
         withheld=withheld,
     )
 
 
-def _unlock(instance_dir: Path, phrase: str | None, *, dry_run: bool) -> bool:
-    """Make the installation key usable, from the phrase if one was given.
+def _unlock(instance_dir: Path, phrase: str | None, *, dry_run: bool) -> bytes | None:
+    """Make the installation key usable, from the phrase if one was given, and return it.
 
     The phrase is verified first, so a wrong one fails the same way with or without a key file. A key file
     that already opens the store is left alone.
     """
     if phrase is not None:
-        verify_recovery_phrase(instance_dir, phrase)
-        if dry_run or _key_usable(instance_dir):
-            return True
+        derived = verify_recovery_phrase(instance_dir, phrase)
+        if dry_run or _usable_key(instance_dir) is not None:
+            return derived
         restore_installation_key(instance_dir, phrase)
-    return _key_usable(instance_dir)
+    return _usable_key(instance_dir)
 
 
-def _key_usable(instance_dir: Path) -> bool:
-    """Whether the key file on disk is there and opens this installation."""
+def _usable_key(instance_dir: Path) -> bytes | None:
+    """The key file on disk, if it is there and opens this installation."""
     try:
-        load_installation_key(instance_dir)
+        return load_installation_key(instance_dir)
     except (SecretStoreStateError, RecoveryPhraseError):
-        return False
-    return True
+        return None
 
 
 def _writable_targets(
     instance_dir: Path,
     entries: list[dict[str, Any]],
-    missing: tuple[dict[str, Any], ...],
+    unreadable: tuple[dict[str, Any], ...],
 ) -> tuple[set[Path], tuple[Path, ...]]:
     """Split the catalog's target files into the whole ones and the gapped ones."""
-    absent = {record["id"] for record in missing}
+    absent = {record["id"] for record in unreadable}
     complete: set[Path] = set()
     withheld: set[Path] = set()
     for entry in entries:

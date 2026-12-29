@@ -33,7 +33,7 @@ import re
 import secrets as pysecrets
 import stat
 import tempfile
-from collections.abc import Container, Iterator
+from collections.abc import Container, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -51,10 +51,11 @@ from ummanu import state_repo
 from ummanu._fsutil import files_revision
 from ummanu.config import _safe_yaml_error, validate
 from ummanu.infra.export_allowlist import is_exported
-from ummanu.memory.canon import CanonTransaction, canon_transaction, recover_canon_undo
+from ummanu.memory.canon import UNDO_DIR, CanonTransaction, canon_transaction, recover_canon_undo
 from ummanu.runtime import role_env
+from ummanu.runtime.paths import INSTANCE_CONFIG_NAME, INSTANCE_ENV, env_value
 from ummanu.runtime.redact import looks_like_credential, redact
-from ummanu.runtime_env import RuntimeEnvError, parse_env_value
+from ummanu.runtime_env import RuntimeEnvError, instance_runtime_env_path, parse_env_value
 from ummanu.secret_words import RECOVERY_WORDS
 
 CATALOG_NAME = "catalog.yaml"
@@ -99,7 +100,7 @@ INSTALLATION_SCOPE = "installation"
 PROJECT_SCOPE_PREFIX = "project:"
 
 # Where a value is materialized: `runtime-env` is the installation's env file, whose path only
-# `role_env.runtime_env_path()` answers; `file` is any other env file, with its path in the catalog.
+# `role_env.installation_runtime_env_path()` answers; `file` is any other env file, with its path in the catalog.
 MATERIALIZE_RUNTIME_ENV = "runtime-env"
 MATERIALIZE_FILE = "file"
 MATERIALIZE_TARGETS = (MATERIALIZE_RUNTIME_ENV, MATERIALIZE_FILE)
@@ -156,9 +157,13 @@ UNSET = Unset()
 
 @dataclass(frozen=True)
 class RemoveResult:
+    """`leftover` is a plaintext env file that no catalog entry writes any more, `deleted` one that is gone."""
+
     secret_id: str
     path: Path
     commit: str
+    leftover: Path | None = None
+    deleted: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -215,7 +220,53 @@ def _store_exists(instance_dir: Path) -> bool:
     ):
         return True
     values_dir = secrets_dir(instance_dir) / VALUES_DIRNAME
-    return values_dir.is_dir() and any(values_dir.iterdir())
+    return values_dir.is_dir() and any(path.name.endswith(VALUE_SUFFIX) for path in values_dir.iterdir())
+
+
+def lost_store_files(instance_dir: Path) -> tuple[str, ...]:
+    """The files a half-lost store lacks; empty for a whole store and for none at all.
+
+    An interrupted write is not a loss: the next store write restores what it left.
+    """
+    if not _store_exists(instance_dir) or (secrets_dir(instance_dir) / UNDO_DIR).exists():
+        return ()
+    needed = (catalog_path(instance_dir), key_params_path(instance_dir))
+    return tuple(f"{SECRETS_DIR_NAME}/{path.name}" for path in needed if not path.exists())
+
+
+def _file_missing(instance_dir: Path, name: str) -> SecretStoreStateError:
+    if lost_store_files(instance_dir):
+        return SecretStoreStateError(
+            f"{name} is missing while other parts of the secret store remain; put it back from a checkpoint"
+        )
+    return SecretStoreStateError("secret store is not initialized; run `ummanu secret init` first")
+
+
+def check_no_store(instance_dir: Path) -> None:
+    """Refuse `init` before it shows a phrase; an interrupted earlier write is restored first."""
+    instance_dir = _live_root(instance_dir)
+    if not secrets_dir(instance_dir).is_dir():
+        return  # Nothing to restore, and a declined init leaves no lock file behind.
+    try:
+        with _locked_store(instance_dir):
+            _refuse_existing_store(instance_dir)
+    except OSError as exc:
+        raise SecretStoreError(f"could not lock {instance_dir}: {exc.strerror}") from None
+
+
+def _refuse_existing_store(instance_dir: Path) -> None:
+    """Refuse `init` over any part of a store: a new key would lock every value sealed with the old one."""
+    if lost := lost_store_files(instance_dir):
+        raise SecretStoreStateError(
+            f"secret store is incomplete: {', '.join(lost)} missing while other parts of it remain. init "
+            "would replace the installation key, and no stored value could be opened again. Put the missing "
+            f"files back from a checkpoint, or move {secrets_dir(instance_dir)} aside to start an empty store"
+        )
+    if is_initialized(instance_dir):
+        raise SecretStoreStateError(
+            "secret store is already initialized; init will not overwrite it. "
+            "Rotating the recovery phrase is a separate operation."
+        )
 
 
 def generate_recovery_phrase(words: int = PHRASE_WORDS) -> str:
@@ -330,10 +381,12 @@ def load_installation_key(instance_dir: Path) -> bytes:
     return material
 
 
-def verify_recovery_phrase(instance_dir: Path, phrase: str) -> None:
-    """Answer whether the phrase opens this store, touching no file."""
+def verify_recovery_phrase(instance_dir: Path, phrase: str) -> bytes:
+    """The installation key the phrase derives, refused unless it opens this store. Touches no file."""
     params = _read_key_params(instance_dir)
-    _check_verifier(_derive_key(phrase, params), params)
+    key = _derive_key(phrase, params)
+    _check_verifier(key, params)
+    return key
 
 
 def restore_installation_key(instance_dir: Path, phrase: str) -> Path:
@@ -377,9 +430,7 @@ def _read_key_params(instance_dir: Path) -> dict[str, Any]:
     try:
         params = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        raise SecretStoreStateError(
-            "secret store is not initialized; run `ummanu secret init` first"
-        ) from None
+        raise _file_missing(instance_dir, KEY_PARAMS_NAME) from None
     except (OSError, ValueError):
         raise SecretStoreStateError(f"could not read {KEY_PARAMS_NAME}") from None
     if not isinstance(params, dict) or params.get("format") != KEY_PARAMS_FORMAT:
@@ -473,9 +524,7 @@ def load_catalog(instance_dir: Path) -> dict[str, Any]:
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        raise SecretStoreStateError(
-            "secret store is not initialized; run `ummanu secret init` first"
-        ) from None
+        raise _file_missing(instance_dir, CATALOG_NAME) from None
     except yaml.YAMLError as exc:
         raise SecretStoreStateError(f"{CATALOG_NAME} is invalid: {_safe_yaml_error(exc)}") from None
     except OSError as exc:
@@ -516,11 +565,25 @@ def _catalog_text(catalog: dict[str, Any]) -> str:
     return yaml.safe_dump(catalog, sort_keys=True, allow_unicode=True, default_flow_style=False)
 
 
-# `status` and `doctor` use these metadata-only functions; they never read values or key material.
+def damaged_values(instance_dir: Path, key: bytes) -> dict[str, str]:
+    """Why each stored value that cannot be opened with `key` stays closed, by secret id.
+
+    Opens every value and returns none; each reason names the id. A value file that is not there is `store_divergence`'s to report.
+    """
+    damaged: dict[str, str] = {}
+    for entry in list_secrets(instance_dir):
+        secret_id = str(entry["id"])
+        if not value_path(instance_dir, secret_id).is_file():
+            continue
+        try:
+            _read_value(instance_dir, secret_id, key)
+        except SecretStoreStateError as exc:
+            damaged[secret_id] = str(exc)
+    return damaged
 
 
 def store_health(instance_dir: Path) -> dict[str, Any]:
-    """Non-secret snapshot of the store for `ummanu status --json`.
+    """Non-secret snapshot of the store for `ummanu status --json`. Metadata only: it opens no value.
 
     No trace of a store is a valid state and reports as absent. A partial store reports what it has
     without raising.
@@ -551,8 +614,9 @@ def store_health(instance_dir: Path) -> dict[str, Any]:
 def store_findings(instance_dir: Path) -> tuple[str, ...]:
     """Everything wrong with the store on disk, for `ummanu doctor`; no trace of a store is no finding.
 
-    Checks catalog/values divergence, key permissions wider than 0600, and a key that is missing or does
-    not open a non-empty store.
+    Checks catalog/values divergence, key permissions wider than 0600, a key that is missing or does not
+    open a non-empty store, and that the key opens every stored value. A finding names the secret id and
+    never carries a value; without a usable key it says that the values were not checked.
     """
     instance_dir = Path(instance_dir)
     if not _store_exists(instance_dir):
@@ -565,6 +629,8 @@ def store_findings(instance_dir: Path) -> tuple[str, ...]:
         secrets = ()
     else:
         findings.extend(f"secret store: {item}" for item in store_divergence(instance_dir))
+        if not secrets and lost_store_files(instance_dir):
+            findings.append(f"secret store: {_file_missing(instance_dir, KEY_PARAMS_NAME)}")
 
     path = key_path(instance_dir)
     wide_permissions = False
@@ -574,13 +640,22 @@ def store_findings(instance_dir: Path) -> tuple[str, ...]:
         info = None
     if info is not None and stat.S_ISREG(info.st_mode) and (info.st_mode & 0o077):
         wide_permissions = True
-        findings.append(f"secret store: installation key permissions are too broad; run chmod 0600 {path}")
+        unchecked = "; the stored values were not checked" if secrets else ""
+        findings.append(
+            f"secret store: installation key permissions are too broad; run chmod 0600 {path}{unchecked}"
+        )
 
     if secrets and not wide_permissions:
         try:
-            load_installation_key(instance_dir)
+            key = load_installation_key(instance_dir)
         except SecretStoreError as exc:
-            findings.append(f"secret store: installation key is missing or unusable: {exc}")
+            findings.append(
+                f"secret store: installation key is missing or unusable: {exc}; "
+                "the stored values were not checked"
+            )
+        else:
+            damaged = damaged_values(instance_dir, key)
+            findings.extend(f"secret store: {damaged[secret_id]}" for secret_id in sorted(damaged))
     return tuple(findings)
 
 
@@ -624,11 +699,7 @@ def initialize_store(instance_dir: Path, *, phrase: str, actor: str) -> InitResu
     catalog = {"version": CATALOG_VERSION, "secrets": []}
 
     with _locked_store(instance_dir):
-        if key_params_path(instance_dir).exists() or catalog_path(instance_dir).exists():
-            raise SecretStoreStateError(
-                "secret store is already initialized; init will not overwrite it. "
-                "Rotating the recovery phrase is a separate operation."
-            )
+        _refuse_existing_store(instance_dir)
         # Checked before the key exists, so no window holds a key the export would copy.
         _assert_key_not_exported()
         catalog_text = _catalog_text(catalog)
@@ -783,10 +854,14 @@ def redaction_values(instance_dir: Path) -> tuple[str, ...]:
     return tuple(values)
 
 
-def remove_secret(instance_dir: Path, *, secret_id: str, actor: str) -> RemoveResult:
+def remove_secret(
+    instance_dir: Path, *, secret_id: str, actor: str, delete_file: bool = False
+) -> RemoveResult:
     """Drop the catalog entry and its envelope together, all or nothing.
 
-    A missing id is an error: a typo must not hide a secret still stored under its real name.
+    A missing id is an error: a typo must not hide a secret still stored under its real name. After the last
+    secret of an env file no `materialize` visits that file, so its plaintext stays: the result names it,
+    and `delete_file` deletes it.
     """
     actor = _clean_actor(actor)
     secret_id = _clean_secret_id(secret_id)
@@ -796,7 +871,8 @@ def remove_secret(instance_dir: Path, *, secret_id: str, actor: str) -> RemoveRe
         entries = {entry["id"]: dict(entry) for entry in catalog["secrets"]}
         if secret_id not in entries:
             raise SecretStoreStateError(f"no secret named {secret_id!r} in the catalog")
-        del entries[secret_id]
+        removed = entries.pop(secret_id)
+        leftover = _leftover_file(instance_dir, removed, entries.values(), delete=delete_file)
         catalog_text = _catalog_text(_catalog(entries))
         _scan_open_file(f"secrets/{CATALOG_NAME}", catalog_text)
         path = value_path(instance_dir, secret_id)
@@ -809,7 +885,69 @@ def remove_secret(instance_dir: Path, *, secret_id: str, actor: str) -> RemoveRe
             except RuntimeError as exc:
                 raise SecretStoreError(f"could not remove {secret_id!r}: {exc}") from None
         revision = store_revision(instance_dir)
-    return RemoveResult(secret_id=secret_id, path=path, commit=revision)
+        if leftover is not None and delete_file:
+            try:
+                leftover.unlink(missing_ok=True)
+            except OSError as exc:
+                raise SecretStoreError(
+                    f"{secret_id!r} is removed from the store, but its plaintext file {leftover} could not be "
+                    f"deleted ({exc.strerror}); delete it by hand"
+                ) from None
+    return RemoveResult(
+        secret_id=secret_id,
+        path=path,
+        commit=revision,
+        leftover=None if delete_file else leftover,
+        deleted=leftover if delete_file else None,
+    )
+
+
+def _leftover_file(
+    instance_dir: Path, removed: dict[str, Any], remaining: Iterable[dict[str, Any]], *, delete: bool
+) -> Path | None:
+    """The env file on disk that `removed` was the last secret of; `delete` refuses one it may not delete."""
+    if not removed.get("materialize"):
+        return None
+    path = _known_target(instance_dir, removed)
+    if delete:
+        # Raises where the path is not this installation's to write.
+        path = materialize_path(instance_dir, removed)
+    if path is None:
+        return None
+    targets = []
+    for entry in remaining:
+        if entry.get("materialize"):
+            targets.append(_known_target(instance_dir, entry))
+            if entry["materialize"].get("target") == MATERIALIZE_RUNTIME_ENV:
+                # Under an override the installation's own file still holds what was written before it.
+                targets.append(instance_runtime_env_path(instance_dir))
+    if any(target is not None and os.path.realpath(target) == os.path.realpath(path) for target in targets):
+        if delete:
+            raise SecretStoreStateError(
+                f"{path} still holds other secrets, so it is not deleted; remove the secret without that "
+                "option and run `ummanu secret materialize`"
+            )
+        return None
+    if delete:
+        _assert_writable_target(instance_dir, path)
+    try:
+        there = path.is_file()
+    except OSError:
+        there = True  # It cannot be inspected, so it is named rather than passed over.
+    return path if there and not _is_store_file(instance_dir, path) else None
+
+
+def _known_target(instance_dir: Path, entry: dict[str, Any]) -> Path | None:
+    """The env file an entry names, for a report; None when its path means nothing on this host.
+
+    An override that `materialize` would refuse is ignored: the installation's own file is the one at stake.
+    """
+    try:
+        return materialize_path(instance_dir, entry)
+    except SecretStoreStateError:
+        if entry["materialize"].get("target") == MATERIALIZE_RUNTIME_ENV:
+            return instance_runtime_env_path(instance_dir)
+        return None
 
 
 def import_env_file(
@@ -923,7 +1061,8 @@ def materialize_secrets(
 ) -> tuple[MaterializeResult, ...]:
     """Write every materializing secret into its env file, in the catalog's `materialize.order`.
 
-    Each target file is written whole, so a variable dropped from the catalog is gone from it. `target`
+    Each target file is written whole, so a variable dropped from the catalog is gone from it, as long as
+    another entry still names the file (`remove_secret` reports the one no entry names). `target`
     narrows to one kind of target; `paths` lets recovery skip a file one of whose secrets is unreadable
     rather than publish it with a line missing.
     """
@@ -971,18 +1110,49 @@ def materialize_secrets(
     return tuple(results)
 
 
+def _runtime_env_target(instance_dir: Path) -> Path:
+    path = role_env.installation_runtime_env_path(instance_dir)
+    ambient = env_value(role_env.RUNTIME_ENV_FILE_ENV, nonempty=True)
+    if ambient is None:
+        return path
+    names = " or ".join(role_env.RUNTIME_ENV_FILE_ENVS)
+    override = Path(ambient).expanduser().resolve()
+    if override != path.resolve():
+        raise SecretStoreStateError(
+            f"{names} names {ambient}, but {INSTANCE_ENV} does not bind this environment to "
+            f"{instance_dir}: unset the override to use {path}"
+        )
+    if override.parent != instance_dir.resolve() and (override.parent / INSTANCE_CONFIG_NAME).exists():
+        raise SecretStoreStateError(
+            f"{names} names {ambient}, the file of another installation: unset the override, or "
+            f"drop --runtime-env, to use {instance_dir / 'runtime.env'}"
+        )
+    return path
+
+
 def materialize_path(instance_dir: Path, entry: dict[str, Any]) -> Path:
     """Resolve one catalog entry's materialization target to a path.
 
-    `runtime-env` never carries a path: `role_env` answers it, override included, so the store and a
-    launched head mean the same file.
+    `runtime-env` never carries a path: `role_env` answers it for this installation, so the store and a
+    launched head mean the same file. An override is refused when it is not bound to this installation or
+    lies in the live root of another one: the write would replace that file whole.
     """
     instruction = entry.get("materialize") or {}
     target = instruction.get("target")
     if target == MATERIALIZE_RUNTIME_ENV:
-        return role_env.runtime_env_path()
+        try:
+            return _runtime_env_target(instance_dir)
+        except SecretStoreError:
+            raise
+        except (OSError, RuntimeError) as exc:
+            raise SecretStoreStateError(f"the runtime env override cannot be used here: {exc}") from None
     if target == MATERIALIZE_FILE:
-        path = Path(str(instruction.get("path", ""))).expanduser()
+        try:
+            path = Path(str(instruction.get("path", ""))).expanduser()
+        except RuntimeError as exc:
+            raise SecretStoreStateError(
+                f"secret {entry.get('id')!r} names a file that cannot be resolved here: {exc}"
+            ) from None
         if not str(path):
             raise SecretStoreStateError(f"secret {entry.get('id')!r} materializes to a file with no path")
         return path if path.is_absolute() else instance_dir / path
@@ -1192,11 +1362,14 @@ def _read_value(instance_dir: Path, secret_id: str, key: bytes) -> bytes:
         raise SecretStoreStateError(
             f"secret {secret_id!r} is catalogued but its value file is missing"
         ) from None
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         raise SecretStoreStateError(f"could not read the value for {secret_id!r}") from None
     if not isinstance(envelope, dict) or envelope.get("id") != secret_id:
         raise SecretStoreStateError(f"value file does not belong to secret {secret_id!r}")
-    return open_value(key, envelope)
+    try:
+        return open_value(key, envelope)
+    except SecretStoreStateError as exc:
+        raise SecretStoreStateError(f"secret {secret_id!r}: {exc}") from None
 
 
 def _stored_value(instance_dir: Path, secret_id: str, key: bytes) -> bytes | None:
@@ -1272,6 +1445,13 @@ def _assert_one_secret_per_line(path: Path, entries: list[dict[str, Any]]) -> No
         seen[order] = entry["id"]
 
 
+def _is_store_file(instance_dir: Path, path: Path) -> bool:
+    """Whether a target is the store's own: its key, catalog, key parameters, values or undo journal."""
+    root = os.path.realpath(secrets_dir(instance_dir))
+    relative = Path(os.path.relpath(os.path.realpath(path), root))
+    return relative.parts[0] in {KEY_NAME, CATALOG_NAME, KEY_PARAMS_NAME, VALUES_DIRNAME, UNDO_DIR}
+
+
 def _assert_writable_target(instance_dir: Path, path: Path) -> None:
     """Refuse a target the snapshot export would copy, or that is not a plain file."""
     try:
@@ -1286,6 +1466,8 @@ def _assert_writable_target(instance_dir: Path, path: Path) -> None:
         relative = path.resolve().relative_to(instance_dir.resolve())
     except ValueError:
         return
+    if _is_store_file(instance_dir, path):
+        raise SecretStoreStateError(f"materialization target {relative} is a file of the secret store itself")
     if is_exported(relative.as_posix()):
         raise SecretStoreError(
             f"materialization target {relative} is a live-root path the snapshot export copies; "

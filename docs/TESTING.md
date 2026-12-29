@@ -67,8 +67,8 @@ your environment therefore cannot be reached by accident. To run a PostgreSQL sh
 install Docker and run `docker pull postgres:16`. Nothing else needs configuring; containers are
 labelled and removed when the process exits.
 
-`tests.test_web_card_history_layout` lays a page out in headless Chrome or Chromium, the one on the
-GitHub runner image in CI. Without a browser it skips locally and fails in CI.
+`tests.test_web_card_history_layout` and `tests.test_web_action_requests` run a page in headless Chrome or
+Chromium, the one on the GitHub runner image in CI. Without a browser they skip locally and fail in CI.
 
 Tests also skip, as designed, when their host tool is absent: `gh`, `codex`, `systemd-analyze`,
 kernel Landlock, root or a free pid. Opt-in environment variables are only for historical comparisons
@@ -105,7 +105,7 @@ consumer. Before you add a helper, check `tests/support` first.
 | `tests/*_fixtures.py` (dispatcher, e2e_stage, fanout, restore, checkpoint, sprint_close, product_issue, webproto_*, runtime_*, ...) | Per-domain setup over the doubles above. `e2e_stage_fixtures` fakes GitHub; restore/checkpoint fixtures build throwaway instances | The suites named in each module docstring |
 | `tests/support/*.py` (`git`, `instance`, `managed_venv`, `local_check_fixture`, `broad_check_fixture`, `call_log`, `dead_pid`, ...) | Temporary Git repos, a disposable instance, a managed venv that is the running interpreter, call-order logs, a dead pid | Shared across suites |
 | `tests/support/*_owners.py`, `tests/source_trees.py`, `tests/source_dependencies.py`, `tests/config_dependencies.py`, `tests/support/task_protocol.py` | Nothing: read-only AST indexes of the checkout for architecture/ownership guards | Architecture, owner and graph tests |
-| `tests/support/browser.py` | Nothing: drives the host's real Chrome once and returns what a probe script measured at each width | `tests/test_web_card_history_layout.py` |
+| `tests/support/browser.py` | Nothing: drives the host's real Chrome once and returns what a probe script measured at each width | `tests/test_web_card_history_layout.py`, `tests/test_web_action_requests.py` |
 | `tests/fixtures/local_pty_*.py`, `tests/fixtures/local_pty_recorded/`, `tests/fixtures/local_pty_journals/` | A head's PTY child (fake TUI, line reader, spinner, orphan) and recorded `claude`/`codex` terminal output | local-PTY runtime, supervisor and progress tests |
 | `tests/fixtures/github_actions_failed_logs/`, `tests/fixtures/ci_evidence/`, `tests/fixtures/gate_attestation_1883.json` | GitHub Actions logs and CI evidence | Gate and dispatcher tests |
 | `tests/fixtures/host/` | A host's `projects.txt`/`units.txt` inventory (`FixtureHostSource`) | `tests/test_host.py` |
@@ -251,8 +251,9 @@ by the product or local tests; this avoids a second implementation of the coupli
 ## Suite manifest
 
 `tests/ci-shards.txt` owns the taxonomy: every top-level `tests/test_*.py` occurs exactly once, under
-one suite name. Unknown names, missing files, stale or duplicate entries and empty suites make the
-manifest invalid before any suite starts. On the control host, check a runner or manifest change
+one suite name. Unknown names, missing files, stale or duplicate entries, empty suites and a
+module-level `test_*` function, which `unittest` never collects, make the manifest invalid before any
+suite starts. On the control host, check a runner or manifest change
 through the declared wrapper:
 
     ummanu check tests/test_ci_shards.py
@@ -279,7 +280,8 @@ Git paths use NUL delimiters. Both rename paths participate in classification.
   `.rst`, `.txt`, `.png`, `.jpg` or `.svg`. The test matrix, typecheck and lint are skipped. There
   are zero test-suite jobs and no hermetic fast run. The aggregate recomputes this classification;
   absent test and coverage artifacts are allowed only for that validated plan. LICENSE, YAML,
-  executable files under docs and other arbitrary paths have no documentation exemption.
+  executable files under docs, Markdown under `packaging/` and `skills/` (the product ships it) and
+  other arbitrary paths have no documentation exemption.
 - `affected`: only selected manifest modules execute, within their original owners. The selector
   parses the base and candidate Python under `src/ummanu/` and `tests/`, resolves direct/relative
   imports, package initialization, literal dynamic imports and literal module references (including
@@ -368,7 +370,9 @@ The runner records `git status --porcelain=v1 --untracked-files=all` for the can
 and after each suite; a green suite requires identical snapshots. Evidence keeps entry counts, digests
 and at most ten changed-status entries.
 
-Each suite also uploads raw coverage `coverage.<suite>` as `ci-coverage-<suite>-<sha>` (line and branch
+Each suite also uploads raw coverage `ci-coverage-<suite>-<sha>/coverage.<suite>` in the artifact
+`ci-coverage-<suite>-<sha>`; the inner directory binds the file to its SHA when a lone artifact is
+unpacked without a directory of its own (line and branch
 coverage of `src/ummanu`, the background agents' `ummanu.automations` included; coverage is a CI-only dependency). The
 aggregate step rejects missing, malformed or uncombinable data as an infrastructure failure and
 publishes `ci-coverage-combined-<sha>` with `combined-coverage.json` (per-file executed/missing/excluded
@@ -419,8 +423,8 @@ PR run does not supersede a failed run with the same names, and supersedes a can
 Use the existing PR run when it supplies the required evidence. Let already-started runs finish;
 if a selected run was interrupted, rerun its failed/cancelled jobs and wait for their terminal
 results. Do not report completion while a selected check remains failed, cancelled or pending.
-The failed aggregate's preceding suite/coverage steps identify its cause; the final shell assertion
-alone does not establish a candidate test defect.
+The failed aggregate's preceding suite/coverage steps identify its cause in the job log and the step
+summary; the final shell assertion alone does not establish a candidate test defect.
 
 Read-only inspection for this repository (replace `CANDIDATE_SHA` with the committed full SHA):
 

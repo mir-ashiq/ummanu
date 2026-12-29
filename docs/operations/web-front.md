@@ -118,7 +118,7 @@ grep -E '^https://' ~/ummanu-data/webfront/Caddyfile     # e.g. https://HOST, ht
 
 ```bash
 sudo systemctl status ummanu-web.service ummanu-web-front.service
-sudo systemctl restart ummanu-web-front.service       # after a render
+sudo systemctl restart ummanu-web-front.service       # after a render; the unit has no reload
 sudo systemctl stop ummanu-web-front.service          # off the public interfaces, now
 python3 -P -m ummanu status --instance INSTANCE   # both units, enabled and active
 ```
@@ -167,8 +167,8 @@ manager/bus connection failure is explicitly unavailable and suppresses inventor
 a native nonzero status carrying `inactive` is an observed inactive state. The historical
 unreachable operator user bus does not establish a user-unit installation or Orca schedule owner.
 Fixture and offline diagnostics retain their no-live-probe behavior. Web, memory and PO process
-receipts still bind the same PID, kernel start ticks, invocation id and process inputs; their
-format and the PO's deferred-until-idle restart are unchanged.
+receipts bind the PID, kernel start ticks, invocation id and process inputs
+([Upgrade](upgrade.md#upgrade)); the PO's deferred-until-idle restart is unchanged.
 
 Restart reasons, from repository-relative changed paths:
 
@@ -277,8 +277,11 @@ ummanu upgrade --instance INSTANCE --no-pull
 - `upgrade --no-pull` compares the venv and the memory service with the moved checkout through the
   dependency and memory process receipts ([Upgrade](upgrade.md#upgrade)), and reconciles both: it reinstalls the
   product with every extra the installation uses when the dependency manifests differ, and restarts the
-  memory service when its revision, code, dependencies, model or pack differ. The `web` step restarts the
+  memory service when its revision, code, dependencies, model, pack or unit file differ. The `web` step restarts the
   transport through its own receipt. Do not install `[dev]` or restart units by hand.
+- The rollback does not downgrade the board store. When the newer release migrated it, the `board-store` step
+  answers `unchanged`, names the store's revision and applies nothing. The older release then reads the newer
+  schema, which works only if the migration was additive; it is not checked here.
 - An `upgrade` that ends `status: failed` did only the steps printed before the failure; it rolls nothing
   back.
 
@@ -287,7 +290,15 @@ dependency or memory receipts. After `ummanu upgrade --no-pull`, also run
 `"$HOME/ummanu/.venv/bin/pip" install -e "$HOME/ummanu[dev,memory]"` and restart
 `ummanu-memory.service`.
 
-A detached checkout makes the next upgrade's `pull` refuse by name. Return explicitly, the same way:
+A detached checkout makes the next upgrade's `pull` refuse by name, also under `--dry-run`. The installed
+revision's own code decides this, so check it after a rollback:
+
+```bash
+git -C ~/ummanu grep -q 'detached HEAD' HEAD -- src/ummanu/installation/upgrade/checkout.py && echo refuses
+```
+
+Without `refuses`, a plain `ummanu upgrade` fast-forwards off the rollback with no warning: pass `--no-pull`
+until you return. Return explicitly, the same way:
 
 ```bash
 git -C ~/ummanu switch main

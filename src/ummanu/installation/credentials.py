@@ -118,7 +118,9 @@ def _open_secret_store(
     write, which keeps a recovery drill off a live installation's env file.
     """
     try:
-        with _runtime_environment({"UMMANU_RUNTIME_ENV_FILE": str(runtime_env)}):
+        with _runtime_environment(
+            {"UMMANU_INSTANCE": str(instance_dir), "UMMANU_RUNTIME_ENV_FILE": str(runtime_env)}
+        ):
             return recover_secrets(instance_dir, phrase=phrase, dry_run=dry_run)
     except (SecretStoreError, StateRepoError) as exc:
         raise InstallError(f"secret store: {exc}") from None
@@ -167,16 +169,21 @@ def _secret_store_step(recovery: SecretRecovery) -> tuple[str, str]:
 
 def _add_secret_steps(result: InstallResult, recovery: SecretRecovery) -> None:
     """One line per secret that did not come back, ids and targets only."""
-    for status, entries in (("locked", recovery.locked), ("missing", recovery.missing)):
+    for status, entries in (
+        ("locked", recovery.locked),
+        ("missing", recovery.missing),
+        ("damaged", recovery.damaged),
+    ):
         for entry in entries:
             where = entry.get("path") or entry.get("target") or "not materialized"
-            result.add(f"secret:{entry['id']}", status, f"{entry.get('environment', '-')} -> {where}")
+            reason = f": {entry['reason']}" if entry.get("reason") else ""
+            result.add(f"secret:{entry['id']}", status, f"{entry.get('environment', '-')} -> {where}{reason}")
     for path in recovery.withheld:
         result.add(f"secret-file:{path}", "withheld", "a secret this file needs is not readable")
 
 
 def _blocked_by_secrets(cause: InstallError, recovery: SecretRecovery, runtime_env: Path) -> InstallError:
-    """Name what is still locked or missing instead of asking for a hand-written file."""
+    """Name what is still locked, missing or damaged instead of asking for a hand-written file."""
     reason = (
         str(cause) if runtime_env.exists() else f"{runtime_env} is not there, and the store is what writes it"
     )

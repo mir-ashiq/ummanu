@@ -2,7 +2,10 @@ import contextlib
 import io
 import json
 import tempfile
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -174,6 +177,24 @@ class IncrementalMemoryIndexTests(unittest.TestCase):
                 self.assertEqual(self.db.read_bytes(), before)
                 self.assertEqual(self.calls, [])
 
+    def test_a_stored_fact_with_tags_that_are_not_text_does_not_stop_the_others(self):
+        facts = {
+            "global/typed": "---\nsource: test\ntags: [web, 8787, on]\n---\nalpha\n",
+            "global/nested": "---\nsource: test\ntags: [web, [a, 1]]\n---\nbeta\n",
+            "global/written-later": "---\nsource: test\ntags: [web, port]\n---\ngamma\n",
+        }
+        self.export.write_text(
+            "".join(
+                json.dumps({"id": fact_id, "path": f"{fact_id}.md", "text": raw}) + "\n"
+                for fact_id, raw in facts.items()
+            ),
+            encoding="utf-8",
+        )
+
+        self.update()
+
+        self.assertEqual(set(self.rows()), set(facts))
+
     def test_without_an_export_the_canon_files_of_a_non_git_root_are_read(self):
         (self.canon / "global").mkdir()
         (self.canon / "global" / "a.md").write_text("---\nsource: test\n---\nalpha\n", encoding="utf-8")
@@ -232,11 +253,51 @@ class IncrementalMemoryIndexTests(unittest.TestCase):
         update_index.assert_called_once_with()
         self.assertEqual(self.calls, [])
 
+    def run_one_watch_interval(self, *loads):
+        # Run the background work inline and stop at the second sleep.
+        with (
+            mock.patch.object(memory_service, "CANON", self.canon),
+            mock.patch.object(memory_service, "CANON_EXPORT", self.export),
+            mock.patch.object(memory_service, "DB_PATH", str(self.db)),
+            mock.patch.object(memory_service, "MODEL", "test-model"),
+            mock.patch.object(memory_service, "DIM", 4),
+            mock.patch.object(memory_service, "_embedder", None),
+            mock.patch.object(memory_service, "load_text_embedding", side_effect=loads),
+            mock.patch.object(memory_service.threading, "Thread") as thread,
+            mock.patch.object(memory_service.time, "sleep", side_effect=[None, StopIteration]),
+        ):
+            thread.return_value.start.side_effect = lambda: thread.call_args.kwargs["target"]()
+            with self.assertRaises(StopIteration):
+                memory_service.start_background_bootstrap()
+            return memory_service.search_ready()
+
+    def test_watcher_indexes_a_fact_written_during_the_first_build(self):
+        self.write_export([("global/a", "alpha")])
+
+        def embed(texts):
+            if not self.calls:
+                self.write_export([("global/a", "alpha"), ("global/b", "bravo")])
+            return [self.embed(text) for text in texts]
+
+        model = mock.Mock()
+        model.embed.side_effect = embed
+        self.assertTrue(self.run_one_watch_interval(model))
+        self.assertEqual(set(self.rows()), {"global/a", "global/b"})
+
+    def test_watcher_retries_a_failed_model_load_without_a_write(self):
+        self.write_export([("global/a", "alpha")])
+        model = mock.Mock()
+        model.embed.side_effect = lambda texts: [self.embed(text) for text in texts]
+        self.assertTrue(self.run_one_watch_interval(RuntimeError("model unavailable"), model))
+        self.assertEqual(set(self.rows()), {"global/a"})
+
     def test_embedder_uses_configured_persistent_cache_and_thread_limit(self):
         fake_embedding = mock.Mock()
         with (
             mock.patch.object(memory_service, "_embedder", None),
-            mock.patch.object(memory_service, "load_text_embedding", return_value=fake_embedding) as embedding,
+            mock.patch.object(
+                memory_service, "load_text_embedding", return_value=fake_embedding
+            ) as embedding,
             mock.patch.object(memory_service, "MODEL", "test-model"),
             mock.patch.object(memory_service, "MODEL_CACHE_DIR", self.root / "fastembed-cache"),
             mock.patch.object(memory_service, "THREADS", 1),
@@ -244,6 +305,62 @@ class IncrementalMemoryIndexTests(unittest.TestCase):
             self.assertIs(memory_service.embedder(), fake_embedding)
 
         embedding.assert_called_once_with("test-model", self.root / "fastembed-cache", 1)
+
+    def test_parallel_searches_run_one_query_inference_at_a_time(self):
+        callers = 4
+        started = threading.Barrier(callers)
+        guard = threading.Lock()
+        running = peak = 0
+
+        class Model:
+            def query_embed(self, text):
+                nonlocal running, peak
+                with guard:
+                    running += 1
+                    peak = max(peak, running)
+                time.sleep(0.05)
+                with guard:
+                    running -= 1
+                yield [float(len(text)), 0.0]
+
+        def search(text):
+            started.wait(timeout=10)
+            return memory_service.embed_query(text).tolist()
+
+        with (
+            mock.patch.object(memory_service, "_embedder", Model()),
+            ThreadPoolExecutor(callers) as pool,
+        ):
+            vectors = list(pool.map(search, ["q"] * callers))
+
+        self.assertEqual(peak, 1)
+        self.assertEqual(len(vectors), callers)
+
+    def test_a_scoped_search_finds_a_permitted_fact_behind_many_nearer_foreign_ones(self):
+        near, far = np.asarray([1, 0, 0, 0], np.float32), np.asarray([0, 1, 0, 0], np.float32)
+        self.write_export([(f"foreign/f{n}", "near") for n in range(30)] + [("global/permitted", "far")])
+        memory_service.incremental_update(
+            self.canon,
+            self.export,
+            self.db,
+            "test-model",
+            4,
+            document_embed=lambda text: far if "far" in text else near,
+        )
+
+        def found(k, **scope):
+            with (
+                mock.patch.object(memory_service, "DB_PATH", str(self.db)),
+                mock.patch.object(memory_service, "embed_query", return_value=near),
+            ):
+                return [(row["scope"], row["text"]) for row in memory_service.search_memory("q", k, **scope)]
+
+        permitted = [("global", "far")]
+        self.assertEqual(found(5, allowed_scopes=frozenset({"global", "product:ummanu"})), permitted)
+        self.assertEqual(found(5, scope="global"), permitted)
+        self.assertEqual(found(5, allowed_scopes=frozenset()), [])
+        self.assertEqual(found(40)[-1:], permitted)
+        self.assertEqual(len(found(3, scope="project:foreign")), 3)
 
     def test_offline_rebuild_fallback_uses_configured_cache_and_thread_limit(self):
         self.write_export([("global/a", "alpha")])

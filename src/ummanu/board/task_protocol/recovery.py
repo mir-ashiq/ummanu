@@ -15,6 +15,7 @@ from ummanu.board.events import BoardEventPending
 from ummanu.board.host import MarkerComment
 from ummanu.board.legacy_codec import positive_int as _positive_int, text as _text
 from ummanu.board.models import Actor, EventKind
+from ummanu.board.owner_handover import HANDED_TO_OWNER
 from ummanu.board.roles import Role
 from ummanu.board.task_protocol.rows import (
     _CODEX_LAUNCH_MODES,
@@ -46,7 +47,7 @@ from ummanu.board.task_protocol.rows import (
 )
 from ummanu.board.task_routing import ACTIVE_STATES
 from ummanu.board.transitions import BoardProtocolError
-from ummanu.dispatch.ownership import bulk_lane, ownership_recovery, reference_lock
+from ummanu.dispatch.ownership import LockWaitExpired, bulk_lane, ownership_recovery, reference_lock
 from ummanu.kernel.errors import TaskError as TaskError
 
 _CANCEL_HINT = "`task cancel --ref <card> --reason <text>` stops its heads, releases it and archives it"
@@ -449,6 +450,7 @@ class RecoveryMixin:
             "restored",
             "retired",
             "dod_item_bound",
+            HANDED_TO_OWNER,
         }
         with (
             reference_lock(self.data_dir, reference) if ownership_change else contextlib.nullcontext(),
@@ -488,6 +490,15 @@ class RecoveryMixin:
                 1,
             ) from cause
 
+    def _discard_after_failure(self, request_id: str) -> None:
+        """Drop the staged request of a failed write, without hiding why it failed.
+
+        After a failed SQL statement the transaction takes no further one, and its rollback drops the
+        request anyway.
+        """
+        with contextlib.suppress(TaskError):
+            self.audit.discard(request_id)
+
     def _post_effect_refusal(self, subject: str) -> TaskError:
         """The refusal of a mutation that failed after its effect.
 
@@ -499,7 +510,7 @@ class RecoveryMixin:
         return TaskError(
             "backend_error",
             f"{subject} did not happen: it was rolled back together with its record, "
-            "so nothing was written and no repair is owed",
+            "so nothing was written to the board and no repair is owed",
             1,
         )
 
@@ -538,20 +549,20 @@ class RecoveryMixin:
         try:
             mutation(task)
         except _CommittedWriteError:
-            raise _audit_repair_required() from None
+            raise self._post_effect_refusal(f"the {kind!r} write") from None
         except Exception:
-            self.audit.discard(request_id)
+            self._discard_after_failure(request_id)
             raise
         try:
             task = self.reader.show(reference)
         except Exception:  # noqa: BLE001 - any post-write read failure is an ambiguous commit.
-            raise _audit_repair_required() from None
+            raise self._post_effect_refusal(f"the {kind!r} write") from None
         event["backend"]["revision"] = _revision(task)
         self.audit.stage(request_id, event)
         try:
             event_id = self.audit.append(request_id, event)
         except OSError:
-            raise _audit_repair_required() from None
+            raise self._post_effect_refusal(f"the {kind!r} write") from None
         return {"action": kind, "task": task, "event_id": event_id, "replayed": False}
 
     def reconcile(
@@ -1075,6 +1086,8 @@ class RecoveryMixin:
 
         try:
             CleanupJournal(self.data_dir).request(task, disposition)
+        except LockWaitExpired:
+            raise  # no live work: the transaction answers that the store was busy.
         except HostError as exc:
             raise TaskError("live_work", str(exc), 3) from exc
 

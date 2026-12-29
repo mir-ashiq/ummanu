@@ -7,6 +7,7 @@ import hashlib
 from collections.abc import Callable
 from typing import Any
 
+from ummanu.board.audit_contract import FOREIGN_CLAIM
 from ummanu.kernel.errors import TaskError
 
 SPRINT_REOPENED = "reopened"
@@ -15,6 +16,20 @@ SPRINT_CLOSED = "closed"
 SPRINT_CLOSEOUT = "closeout_written"
 #: Processes of different releases exclude each other only through this number.
 _SPRINT_LOCK_KEY = 1_600
+
+
+class SprintCloseLocks(Exception):
+    """The cards and issues a close must lock before its transaction; it has written nothing yet."""
+
+    def __init__(self, cards: frozenset[str], issues: frozenset[str]) -> None:
+        super().__init__("the sprint close needs the locks of its cards and issues first")
+        self.cards = cards
+        self.issues = issues
+
+    def missing(self, held: SprintCloseLocks | None) -> bool:
+        return not (self.cards <= (held.cards if held else set())) or not (
+            self.issues <= (held.issues if held else set())
+        )
 
 
 def lock_sprint_operations(client: Any) -> None:
@@ -35,8 +50,11 @@ def _sql_atomic(method: Callable[..., dict[str, Any]]) -> Callable[..., dict[str
             with self.client.transaction():
                 lock_sprint_operations(self.client)
                 return method(self, *args, **kwargs)
+        except SprintCloseLocks:
+            raise
         except TaskError as exc:
-            if isinstance(request_id, str):
+            # A foreign claim leaves the staged record to the operation that owns the request id.
+            if isinstance(request_id, str) and exc.message != FOREIGN_CLAIM:
                 try:
                     self.transactions.drop(request_id)
                 except TaskError:

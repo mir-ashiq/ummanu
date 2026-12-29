@@ -160,7 +160,9 @@ paths are relative to `data_dir`, except `memory.facts`: `state/memory/facts` is
 root. Older manifests remain readable; editing a manifest does not relocate data.
 
 Memory facts use optional YAML mapping frontmatter between exact, unindented `---` lines (LF or CRLF;
-the closing line may end at EOF). The writer and indexer report malformed frontmatter as a controlled error. Snapshot
+the closing line may end at EOF). The writer and indexer report malformed frontmatter as a controlled error. `tags`
+is text or a flat list; each tag is kept as written, also one YAML reads as a number, a boolean or a date, and the
+writer refuses a nested one. Snapshot
 export preserves the original fact text, including malformed facts, so a checkpoint does not discard
 material that needs repair.
 
@@ -583,7 +585,12 @@ The snapshot never contains the raw installation key (`secrets/installation.key`
 matched by the export allowlist, so it exists only on its host) or the recovery phrase, which
 `secret init` shows once and the product stores nowhere. Documentation never reads or repeats a
 secret's value. With the phrase the key is rebuilt and values return byte for byte; without it `recover`
-prints a locked/missing report and writes nothing. Losing the phrase means reissuing secrets, not
+prints a locked/missing report and writes nothing. An envelope the key does not open is reported as
+damaged, by id and with the reason: the files that need it are not written, and the closing status names
+the store as not whole. Like a missing one, a damaged secret fails the command only when `runtime.env`
+needs it. Put back a good copy of the envelope or set the value again. A store that lost its catalog or its key
+parameters is reported as incomplete, naming the missing files, and no secret of it is opened. Losing the
+phrase means reissuing secrets, not
 losing the installation. Command contracts are in [Protocols](protocols/installation.md#secrets).
 
 Security boundary: a trusted single-user host. Board and memory endpoints listen on loopback. External
@@ -674,10 +681,13 @@ engine-independent set, with the whole board, Done cards included. A `full` arch
 client; its manifest records source Alembic head, server/client version, table counts and purpose. The
 dump covers every board table, the owner events (`owner_events`) and the PO sessions, turns and feed
 included, so `restore-postgres` brings them back. The
-dump is taken after the pipeline pause, and its table counts are taken inside the same exported
-snapshot the dump reads, so rows the pause itself writes are in both or neither. `backup verify`
+dump is taken after the pipeline pause. The board export, the table counts and the dump read one
+database snapshot, and the archive takes that export's own files and PO queue, not what a checkpoint or
+the PO service leaves in the data directory later. So a comment or a PO turn written while the archive
+is made is in all of them or in none. `backup verify`
 checks the manifest's counts are well formed but does not decode the dump; `restore-postgres` is the
-check that the restored rows match them. It also reads the board export as `restore-board` does and
+check that the restored rows match them. An archive whose manifest does not record the shared snapshot
+(`board_export_snapshot`) gets a warning that `restore-postgres` may refuse it. It also reads the board export as `restore-board` does and
 reports one that `restore-board` would refuse on any target; `restore` still unpacks such an archive. No
 archive carries a database password, role secret, `board-store.env` or the memory model cache
 `memory/fastembed-cache` (the index rebuild downloads the model again). Of `secrets/` an archive
@@ -939,8 +949,8 @@ After the clone step, `recover` (`installation.commands.install`) runs one seque
    (`<data>/webfront/owner-password.env`). Before it writes, a file target already present in a data
    directory ummanu has not laid out (no data manifest) is refused by path and no secret is written;
    in a laid-out one it is refreshed. Without the phrase it writes nothing, reports locked/missing,
-   and `runtime.env` stays as it is. Locked or missing `runtime.env` secrets gate only activation:
-   with `board-store.env` present, recovery still runs the checkpoint, head registry, board, PO SQL,
+   and `runtime.env` stays as it is. Locked, missing or damaged `runtime.env` secrets gate only
+   activation: with `board-store.env` present, recovery still runs the checkpoint, head registry, board, PO SQL,
    memory and project steps, then skips the host step and reports recovery incomplete.
 2. **Ownership barrier.** The live root, secrets, locks and declared data root are handed to
    `--installation-user` before that user's Git or remote child can consume a restored key. A
@@ -1358,7 +1368,7 @@ Retry is the same command with the same checkpoint, and resumes the same source-
 
 - A missing `board-store.env` (the app SQL credential) skips the board and this phase with that
   reason; nothing is begun. Restore it and rerun the same `recover`.
-- Locked or missing `runtime.env` secrets do not block this phase: the SQL restore and inert
+- Locked, missing or damaged `runtime.env` secrets do not block this phase: the SQL restore and inert
   contexts complete and only the host step is skipped. Rerun `recover` with the recovery phrase;
   the finished phase is not repeated.
 - Missing provider authentication does not block this restore. Authenticate each provider CLI
@@ -1536,7 +1546,9 @@ Sprint `po_session` and card `po_origin` metadata cannot reconstruct the absent 
 
 The import restores sprint entities whole (goal, Definition of Done, repositories, product, issues,
 reservations, status, budget, current card, resume, entries, source audit metadata). A restored entity
-is a new board row: its own dates describe the restore; source dates are in its audit metadata.
+is a new board row: its creation and update dates describe the restore; source dates are in its audit
+metadata. Comments (task, Issue, Product and sprint) and the last move of a card keep their exported
+times, to the second; a move whose time the export does not carry is restored as unknown.
 Before its first write the import refuses open sprints this installation would not admit together and
 an open sprint whose observer head is not registered; it applies no other sprint-opening validation.
 Parity compares whether `product`, `issues` and reservations are present, not only

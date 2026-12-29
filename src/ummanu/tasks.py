@@ -162,6 +162,7 @@ from ummanu.board.task_protocol.rows import (
     _blocker_refs as _blocker_refs,
     _charge_time as _charge_time,
     _check_execution_record as _check_execution_record,
+    _check_open,
     _CommittedWriteError as _CommittedWriteError,
     _create_metadata as _create_metadata,
     _create_metadata_values as _create_metadata_values,
@@ -1252,6 +1253,7 @@ class TaskWriter(TaskCreationMixin, DispatcherTaskWrites, SprintGuardMixin, Reco
             reason=record,
             request_id=request_id,
             po_session=po_session.strip(),
+            archived_refusal="transition_forbidden",
             finish=self._transition_cleanup(
                 task, source=task["state"], target=CardState.DONE, reason=record, role=role
             ),
@@ -1292,6 +1294,7 @@ class TaskWriter(TaskCreationMixin, DispatcherTaskWrites, SprintGuardMixin, Reco
 
         def payload(task: dict[str, Any]) -> dict[str, Any]:
             _check_execution_record(task)
+            _check_open(task, "transition_forbidden")
             kind = str(task.get("type") or "")
             if not is_po_executed(task):
                 raise TaskError(
@@ -1733,6 +1736,8 @@ class TaskWriter(TaskCreationMixin, DispatcherTaskWrites, SprintGuardMixin, Reco
             actor=actor,
             reason=f"claimed by {worker}",
             request_id=request_id,
+            # The dispatcher's claim pass skips this code and goes on to the next Ready card.
+            archived_refusal="claim_conflict" if existing is None else "",
             finish=lambda _card: self.client.call(
                 "saveTaskMetadata",
                 task_id=_task_number(task),
@@ -1892,6 +1897,7 @@ class TaskWriter(TaskCreationMixin, DispatcherTaskWrites, SprintGuardMixin, Reco
             release_merge=release_merge,
             wait_outcome=wait_outcome,
             rejected_candidate=rejected_candidate,
+            archived_refusal="transition_forbidden" if existing is None else "",
             finish=self._transition_cleanup(
                 task,
                 source=source,
@@ -2042,13 +2048,15 @@ class TaskWriter(TaskCreationMixin, DispatcherTaskWrites, SprintGuardMixin, Reco
         wait_outcome: str | None = None,
         po_session: str | None = None,
         rejected_candidate: dict[str, Any] | None = None,
+        archived_refusal: str = "",
         finish: Callable[[Any], None] | None = None,
     ) -> MutationResult:
         """Run a Card state edge through the typed adapter.
 
         Request staging, the board effect, `finish` and the committed audit share one `_mutation()`:
         PostgreSQL rolls them back together, a client without transactions keeps partial-state recovery. The
-        adapter reads the live sprint binding itself.
+        adapter reads the live sprint binding itself. `archived_refusal` is the error code an archived
+        card is refused with; a replay leaves it empty.
         """
         try:
             with (
@@ -2060,6 +2068,8 @@ class TaskWriter(TaskCreationMixin, DispatcherTaskWrites, SprintGuardMixin, Reco
                 ),
                 self._mutation(),
             ):
+                if archived_refusal:
+                    _check_open(self.reader.show(reference), archived_refusal)
 
                 def finish_with_decline(entity: Any) -> None:
                     if finish is not None:
@@ -2317,7 +2327,9 @@ class TaskWriter(TaskCreationMixin, DispatcherTaskWrites, SprintGuardMixin, Reco
         }
 
         def mutation(task: dict[str, Any]) -> Any:
-            if task["state"] not in EDITABLE_STATES:
+            # The staged request holds the store's request lock, which every claim and move takes too, so
+            # only this read is safe from a claim that committed after the caller's.
+            if self.reader.show(reference)["state"] not in EDITABLE_STATES:
                 raise TaskError("edit_forbidden", "edit requires a card in Issues, Ready or Blocked", 3)
             number = _task_number(task)
             update: dict[str, Any] = {}

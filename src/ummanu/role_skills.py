@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 import tomllib
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,8 @@ OWNERSHIP_MARKER_TEXT = (
     "Delivered by `ummanu role-skills sync`, which removes this directory once no manifest\n"
     "declares the skill for this root.\n"
 )
+# Starts the marker line that lists the delivered files, as a JSON array of relative paths.
+MARKER_FILES = "files: "
 # A SKILL.md a manifest's repository has shipped, as `git log --raw` names it.
 SHIPPED_SKILL = re.compile(r"(?:^|/)roles/[^/]+/([^/]+)/SKILL\.md$")
 
@@ -257,6 +260,116 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _source_files(root: Path) -> dict[Path, Path]:
+    """Every file the copy of a source skill gets, by its relative path, without bytecode caches and marker."""
+
+    def refuse(exc: OSError) -> None:
+        raise exc
+
+    files: dict[Path, Path] = {}
+    for current, directories, names in os.walk(root, onerror=refuse, followlinks=True):
+        directories[:] = [name for name in directories if name != "__pycache__"]
+        files.update(
+            (path.relative_to(root), path) for name in names if (path := Path(current) / name).is_file()
+        )
+    files.pop(Path(OWNERSHIP_MARKER), None)
+    return files
+
+
+def _marker_text(files: Iterable[Path]) -> str:
+    """The marker of a copy that holds these files."""
+    return f"{OWNERSHIP_MARKER_TEXT}{MARKER_FILES}{json.dumps(sorted(str(path) for path in files))}\n"
+
+
+def _delivered_files(dest: Path) -> list[Path]:
+    """The files the last sync wrote into a copy, as its marker lists them; none without a readable list."""
+    try:
+        lines = (dest / OWNERSHIP_MARKER).read_text(encoding="utf-8").splitlines()
+        listed = json.loads(
+            next(line for line in lines if line.startswith(MARKER_FILES))[len(MARKER_FILES) :]
+        )
+    except (OSError, ValueError, StopIteration):
+        return []
+    if not isinstance(listed, list):
+        return []
+    paths = [Path(name) for name in listed if isinstance(name, str)]
+    return [path for path in paths if not path.is_absolute() and ".." not in path.parts]
+
+
+def _is_source_itself(item: ExpectedSkill) -> bool:
+    """Whether the delivered directory is a link to the source, which is current by itself."""
+    return item.dest.resolve() == item.source.resolve()
+
+
+def _changed_files(item: ExpectedSkill) -> list[Path]:
+    """What a sync would write into a delivered copy, its marker included."""
+    if _is_source_itself(item):
+        return []
+    source = _source_files(item.source)
+    changed = [
+        relative
+        for relative, path in source.items()
+        if not (item.dest / relative).is_file() or _sha256(item.dest / relative) != _sha256(path)
+    ]
+    marker = item.dest / OWNERSHIP_MARKER
+    if not marker.is_file() or marker.read_bytes() != _marker_text(source).encode("utf-8"):
+        changed.append(Path(OWNERSHIP_MARKER))
+    return sorted(changed)
+
+
+def _dropped_files(item: ExpectedSkill) -> list[Path]:
+    """The files an earlier sync delivered that the source no longer has.
+
+    A file behind a linked directory of the copy is somebody else's.
+    """
+    if _is_source_itself(item):
+        return []
+    source = _source_files(item.source)
+    return sorted(
+        path
+        for path in _delivered_files(item.dest)
+        if path not in source
+        and (item.dest / path).is_file()
+        and not any((item.dest / parent).is_symlink() for parent in list(path.parents)[:-1])
+    )
+
+
+def _remove_dropped_files(item: ExpectedSkill) -> None:
+    """Delete the dropped files, and the directories that leaves empty."""
+    for relative in _dropped_files(item):
+        (item.dest / relative).unlink()
+        for parent in list(relative.parents)[:-1]:
+            directory = item.dest / parent
+            if any(child.name != "__pycache__" for child in directory.iterdir()):
+                break
+            shutil.rmtree(directory)
+
+
+def _deliver(item: ExpectedSkill) -> None:
+    """Make a copy hold the files of its source, and list them in its marker."""
+    if _is_source_itself(item):
+        return
+    _remove_dropped_files(item)
+    source = _source_files(item.source)
+    for relative, path in source.items():
+        target = item.dest / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() and target.samefile(path):
+            continue
+        # A read-only copy cannot be written, only replaced.
+        target.unlink(missing_ok=True)
+        shutil.copy2(path, target)
+    (item.dest / OWNERSHIP_MARKER).write_text(_marker_text(source), encoding="utf-8")
+
+
+def _refuse_unknown_targets(registry: SkillRegistry, target_filter: set[str] | None) -> None:
+    unknown = sorted((target_filter or set()) - set(registry.targets))
+    if unknown:
+        raise RegistryError(
+            f"unknown target: {', '.join(unknown)} (known targets: {', '.join(sorted(registry.targets))})"
+        )
 
 
 def load_manifest(path: Path | None = None) -> dict[str, Any]:
@@ -770,6 +883,7 @@ def audit(
     data_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     registry = load_registry(instance_path, product_manifest=product_manifest)
+    _refuse_unknown_targets(registry, target_filter)
     data_dir = resolve_data_dir(registry, instance_path, data_dir)
     config_errors = find_overlapping_target_roots(registry, home, data_dir)
     expected = iter_expected(registry, home, data_dir)
@@ -784,7 +898,7 @@ def audit(
     ]
 
     missing: list[dict[str, str]] = []
-    drift: list[dict[str, str]] = []
+    drift: list[dict[str, Any]] = []
     source_missing: list[dict[str, str]] = []
 
     for item in expected:
@@ -806,10 +920,10 @@ def audit(
         if not dest_skill.is_file():
             missing.append(base)
             continue
-        source_hash = _sha256(source_skill)
-        dest_hash = _sha256(dest_skill)
-        if source_hash != dest_hash:
-            drift.append(base | {"source_hash": source_hash, "dest_hash": dest_hash})
+        changed = [str(path) for path in _changed_files(item)]
+        dropped = [str(path) for path in _dropped_files(item)]
+        if changed or dropped:
+            drift.append(base | {"changed": changed, "dropped": dropped})
 
     by_target: dict[str, dict[str, int | str]] = {}
     for item in expected:
@@ -900,10 +1014,12 @@ def sync(
 ) -> dict[str, Any]:
     """Deliver every expected skill and entry point, or refuse before writing anything.
 
-    A half-applied registry is worse than none, because the next audit cannot tell the two apart. Copies
-    no manifest declares for their root anymore are removed only when `find_retired` proves them ours.
+    A half-applied registry is worse than none, because the next audit cannot tell the two apart. In a
+    copy, only a file an earlier sync delivered and the source dropped is deleted. Copies no manifest
+    declares for their root anymore are removed only when `find_retired` proves them ours.
     """
     registry = load_registry(instance_path, product_manifest=product_manifest)
+    _refuse_unknown_targets(registry, target_filter)
     data_dir = resolve_data_dir(registry, instance_path, data_dir)
     problems = unmaterializable(registry, home, target_filter, data_dir)
     if problems:
@@ -917,11 +1033,7 @@ def sync(
 
     copied: list[dict[str, str]] = []
     for item in expected:
-        item.dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(item.source, item.dest, dirs_exist_ok=True)
-        marker = item.dest / OWNERSHIP_MARKER
-        if not marker.is_file() or marker.read_text(encoding="utf-8") != OWNERSHIP_MARKER_TEXT:
-            marker.write_text(OWNERSHIP_MARKER_TEXT, encoding="utf-8")
+        _deliver(item)
         copied.append(
             {
                 "target": item.target,
@@ -987,6 +1099,8 @@ def render_markdown(result: dict[str, Any]) -> str:
                     f"[{item.get('origin', PRODUCT_ORIGIN)} {item.get('manifest', manifest_path())}]"
                     f" -> {item['dest']}"
                 )
+                lines.extend(f"  - {name}: missing or different" for name in item.get("changed", []))
+                lines.extend(f"  - {name}: dropped by the source" for name in item.get("dropped", []))
     if result.get("entry_points"):
         lines.extend(["", "Command entry points:"])
         for item in result["entry_points"]:

@@ -283,6 +283,7 @@ def _prepare_batch(*, nonblocking: bool = False, project: str | None = None) -> 
             # without advancing.
             base = {key: STATE.load_watermark().get(key) for key in batch["pending"]}
             harvest.advance(STATE, harvest.pending_record(batch, identity, base, project), identity, project)
+        harvest.log_malformed(STATE, batch)
         return batch
 
 
@@ -326,6 +327,7 @@ def cmd_precheck() -> int:
         print("curator: cursor settlement is busy; tick deferred", file=sys.stderr)
         return PRECHECK_DEFERRED
     except harvest.PendingError as exc:
+        STATE.log_run("precheck", result="pending-refused", error=str(exc))
         print(f"curator: {exc}", file=sys.stderr)
         return 1
     if batch["sessions"] or batch["memory"]:

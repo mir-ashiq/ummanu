@@ -14,12 +14,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ummanu.board.models import CardState
 from ummanu.dispatch import attempt_accounting
 from ummanu.dispatch.card_roles import REVIEW_ROLE, WORKER_ROLE, card_kind, head_role
 from ummanu.dispatch.head_run_merge import _merge_launch_head_runs
 from ummanu.dispatch.heartbeat import intent_heartbeat_identity
 from ummanu.dispatch.helpers import scrub_host_output
-from ummanu.dispatch.state import DispatcherRecord, LaunchIntent
+from ummanu.dispatch.state import DispatcherRecord, LaunchIntent, attempt_request_id
 from ummanu.dispatch.tui import (
     DELIVERY_RECEIPT_ACCEPTED,
     DELIVERY_RECEIPT_REFUSED,
@@ -43,6 +44,7 @@ from ummanu.dispatch.watchdog import (
     head_process_status,
     initial_output_stall_seconds,
     pid_file_path,
+    wait_cycle_token,
 )
 from ummanu.runtime.head import operations as head_ops
 from ummanu.runtime.head.identity import current_boot_id
@@ -70,6 +72,9 @@ LAUNCH_DELIVERY_HANDOFF_PENDING = "handoff_pending"
 LAUNCH_DELIVERY_WORKER_FENCED = "worker_fenced"
 # Ticks a launch may hold its card with an unaccepted pointer before its head is stopped and relaunched.
 LAUNCH_DELIVERY_MAX_ATTEMPTS = int(os.environ.get("UMMANU_LAUNCH_DELIVERY_MAX_ATTEMPTS", "5") or 5)
+
+# The delivery attempts above start over on each new head. Bound replacements separately.
+MAX_UNDELIVERABLE_LAUNCHES = 3
 
 # Catch only storage failures: other errors must not masquerade as unwritable state.
 STORAGE_ERRORS = (OSError, ValueError, TypeError, UnicodeError)
@@ -239,6 +244,8 @@ def write_launch_intent(
     role = card_kind(role)
     previous = dict(getattr(record, "launch_intent", None) or {})
     previous_workspace_settled = record.workspace_settled
+    waiting_field = f"{role}_waiting_since"
+    previous_waiting_since = getattr(record, waiting_field)
     snapshot_field = "review_local_run_snapshot" if role == REVIEW_ROLE else "worker_local_run_snapshot"
     previous_snapshot = dict(getattr(record, snapshot_field, {}) or {})
     reserved = record.attempt_round if round_number is None else round_number
@@ -265,9 +272,12 @@ def write_launch_intent(
         policy_round = record.review_baseline if role == REVIEW_ROLE else record.report_generation
         setattr(record, snapshot_field, snapshot_for_round(task, role, policy_round, previous_snapshot))
     record.workspace_settled = False
-    previous_launch_boot = record.worker_launch_boot
-    if role == WORKER_ROLE:
-        record.worker_launch_boot = current_boot_id()
+    # An open wait restarts with the new head, also when a later tick has to finish this launch.
+    if previous_waiting_since:
+        setattr(record, waiting_field, time.time())
+    boot_field = "review_launch_boot" if role == REVIEW_ROLE else "worker_launch_boot"
+    previous_launch_boot = getattr(record, boot_field)
+    setattr(record, boot_field, current_boot_id())
     record.launch_intent = LaunchIntent(
         role=role,
         action=action,
@@ -292,7 +302,8 @@ def write_launch_intent(
     except STORAGE_ERRORS as exc:
         record.launch_intent = previous
         record.workspace_settled = previous_workspace_settled
-        record.worker_launch_boot = previous_launch_boot
+        setattr(record, waiting_field, previous_waiting_since)
+        setattr(record, boot_field, previous_launch_boot)
         setattr(record, snapshot_field, previous_snapshot)
         return f"{type(exc).__name__}: {exc}"
     return None
@@ -337,6 +348,8 @@ def confirm_launch_intent(
     if delivery is not None:
         # Persist delivery confirmation with its run; recovery never infers it from a heartbeat.
         intent["delivery"] = dict(delivery)
+    if not undelivered_launch_delivery(intent):
+        record.undeliverable_launches = 0
     intent["launched"] = True
     record.launch_intent = intent
     records[ref] = record
@@ -913,8 +926,9 @@ def _adopt_launch_intent(
     undelivered = undelivered_launch_delivery(intent)
     if undelivered:
         return refuse_undelivered_launch(
-            runtime, payload, records, ref, record, intent, role, step, undelivered
+            runtime, payload, records, task, record, intent, role, step, undelivered
         )
+    record.undeliverable_launches = 0
     launched_at = float(intent.get("at") or 0.0) or time.time()
     record.workspace = record.workspace or str(intent.get("workspace") or "")
     handle = str(intent.get("handle") or "")
@@ -956,6 +970,8 @@ def _adopt_launch_intent(
                 )
             forget_role_head(record, WORKER_ROLE)
         record.state = "reviewing"
+        record.review_infra_failures = 0
+        record.review_infra_error = ""
         record.review_started_at = record.review_progress_at = launched_at
         if not record.review_commit:
             # The worker is down and the reviewer writes no commits, so HEAD is still the sha the
@@ -1002,7 +1018,7 @@ def stop_undeliverable_launch(
     runtime: Any,
     payload: dict[str, Any],
     records: dict[str, DispatcherRecord],
-    ref: str,
+    task: dict[str, Any],
     record: DispatcherRecord,
     intent: dict[str, Any],
     role: str,
@@ -1012,19 +1028,61 @@ def stop_undeliverable_launch(
     attempts: int,
     reason: str,
 ) -> dict[str, Any]:
-    """Stop a launch that never accepted its pointer, so the ordinary path makes it again.
+    """Stop a head that never accepted its pointer and charge the launch against its retry limit.
 
     Only a confirmed stop releases the intent; otherwise no second head may open beside the first.
     """
+    ref = task["ref"]
     failure = stop_launch_intent(runtime, record, intent, role)
-    if failure is None:
-        keep_reserved_round(runtime, record, intent)
     records[ref] = record
-    _persist_quietly(runtime, payload, records)
     if failure is not None:
+        _persist_quietly(runtime, payload, records)
         return head_stop_unconfirmed(
             step=step, ref=ref, attempt_id=record.attempt_id, role=role, reason=failure
         )
+    keep_reserved_round(runtime, record, intent)
+    if role == REVIEW_ROLE and record.gate_state == "green":
+        # Only a confirmed stop qualifies for the same hold as a reviewer that never started.
+        from ummanu.dispatch.review import review_infrastructure_failure
+
+        outcome = review_infrastructure_failure(
+            runtime,
+            task,
+            records,
+            record,
+            record.attempt_id,
+            payload=payload,
+            reason=reason,
+            outcome_reason=reason,
+        )
+        if outcome["status"] == "blocked":
+            return outcome
+    else:
+        record.undeliverable_launches += 1
+        if record.undeliverable_launches >= MAX_UNDELIVERABLE_LAUNCHES:
+            reason = (
+                f"{role_label(role)} infrastructure failed on {record.undeliverable_launches} "
+                f"consecutive launches: {reason}"
+            )
+            attempt_accounting.terminal_effect(
+                runtime,
+                task,
+                record,
+                target=CardState.BLOCKED,
+                reason=reason,
+                request_id=attempt_request_id(
+                    record.attempt_id,
+                    infrastructure_action(f"{role}-launch-blocked"),
+                    ref,
+                    wait_cycle_token(record),
+                ),
+                terminal_state="blocked",
+                disposition="blocked",
+                blocked_reason="infrastructure",
+            )
+            runtime.save_records(payload, records)
+            return {"status": "blocked", "step": step, "pilot_ref": ref, "reason": reason}
+        _persist_quietly(runtime, payload, records)
     return {
         "status": "degraded",
         "step": step,
@@ -1034,7 +1092,7 @@ def stop_undeliverable_launch(
         "head": str(intent.get("head") or ""),
         "readiness": readiness,
         "attempts": attempts,
-        "reason": reason,
+        "reason": f"{reason}; it has been stopped and the launch is made again",
     }
 
 
@@ -1042,7 +1100,7 @@ def refuse_undelivered_launch(
     runtime: Any,
     payload: dict[str, Any],
     records: dict[str, DispatcherRecord],
-    ref: str,
+    task: dict[str, Any],
     record: DispatcherRecord,
     intent: dict[str, Any],
     role: str,
@@ -1054,6 +1112,7 @@ def refuse_undelivered_launch(
     Until acceptance nothing is routed, frozen, transitioned or consumed. After
     LAUNCH_DELIVERY_MAX_ATTEMPTS the head is stopped through its intent.
     """
+    ref = task["ref"]
     attempts = int(undelivered.get("attempts") or 0)
     state = str(undelivered.get("state") or "")
     head = str(intent.get("head") or "")
@@ -1063,7 +1122,7 @@ def refuse_undelivered_launch(
             runtime,
             payload,
             records,
-            ref,
+            task,
             record,
             intent,
             role,
@@ -1072,7 +1131,7 @@ def refuse_undelivered_launch(
             attempts=attempts,
             reason=(
                 f"the {role_label(role)} head never accepted its pointer in {attempts} attempts "
-                f"({pane_state_label(state)}); it has been stopped and the launch is made again"
+                f"({pane_state_label(state)})"
             ),
         )
     next_at = float(undelivered.get("next_at") or 0.0)

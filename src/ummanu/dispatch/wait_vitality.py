@@ -129,27 +129,39 @@ def wait_watchdog(
         # An unavailable runtime proves neither death nor progress: keep the head and the wait ceiling.
         status = {"known": False, "live": True, "reason": "runtime-unavailable"}
         runtime_reason = scrub_host_output(str(exc))
-    if status.get("identity_mismatch"):
+    mismatch = status.get("identity_mismatch")
+    pid_status = status.get("pid_status")
+    with tick_stage("observation"):
+        end = runtime.host.head_run_end(
+            record.role_head_run(kind),
+            heartbeat_state=str(pid_status.get("state") or "") if isinstance(pid_status, dict) else "",
+            launched_boot=getattr(record, f"{kind}_launch_boot"),
+        )
+    if end is not None:
+        status = {**status, "run_end": end}
+    if mismatch:
+        # The journal belongs to our run. The live process does not, even if our run has ended.
+        reason = "the heartbeat names a live process with a mismatching launch identity"
+        now = time.time()
+        if end is not None:
+            reduce_and_store_vitality_episode(
+                runtime, task, record, records, payload, {"run_end": end}, kind=kind, now=now,
+            )
+            reason += f"; the head's run has ended ({end.describe()})"
+        escalation = _escalate_unobservable_wait(
+            runtime, task, record, records, payload, attempt_id,
+            kind=kind, now=now, ceiling=_stall_seconds(kind), runtime_reason=reason,
+        )
+        if escalation is not None:
+            return escalation
         return _wait_outcome(
             status="degraded",
             kind=kind,
             pilot_ref=task["ref"],
             attempt_id=attempt_id,
             action=f"{kind}-heartbeat-identity-mismatch",
-            reason="the heartbeat names a live process with a mismatching launch identity",
+            reason=reason,
         )
-    if kind == "worker":
-        # A run proven ended (its journal's exit, or a launch identity lost with an earlier boot)
-        # reduces to Dead below, however the pid heartbeat reads.
-        pid_status = status.get("pid_status")
-        with tick_stage("observation"):
-            end = runtime.host.head_run_end(
-                record.worker_head_run,
-                heartbeat_state=str(pid_status.get("state") or "") if isinstance(pid_status, dict) else "",
-                launched_boot=record.worker_launch_boot,
-            )
-        if end is not None:
-            status = {**status, "run_end": end}
     # A turn that ended on a provider error outranks every stall reading: the head was refused, it is not
     # late. The answer is the next head of its chain, not a nudge, a respawn into the same provider or
     # Blocked.
@@ -438,7 +450,6 @@ def _decide_wait_by_verdict(
     if policy_outcome is not None:
         return policy_outcome
     stall = _stall_seconds(kind)
-    waiting_since = float(getattr(record, f"{kind}_waiting_since") or 0.0)
     started_at = float(getattr(record, f"{kind}_started_at") or 0.0)
     pid_confirmed = bool(status.get("pid_confirmed"))
     if (
@@ -459,7 +470,7 @@ def _decide_wait_by_verdict(
             cause=CAUSE_STALL,
             trigger=f"no terminal output since launch for {int(now - started_at)}s",
         )
-    if progress_at and now - progress_at > stall:
+    if activity and progress_at and now - progress_at > stall:
         return _trigger_wait_watchdog(
             runtime,
             task,
@@ -471,60 +482,51 @@ def _decide_wait_by_verdict(
             cause=CAUSE_STALL,
             trigger=f"no terminal output for {int(now - progress_at)}s",
         )
-    if not waiting_since:
-        setattr(record, f"{kind}_waiting_since", now)
-        runtime.save_records(payload, records)
-        return plain_wait()
-    unobserved_for = now - waiting_since
-    if unobserved_for >= stall:
-        return _escalate_unobservable_wait(
-            runtime,
-            task,
-            record,
-            attempt_id,
-            kind=kind,
-            seconds=int(unobserved_for),
-            ceiling=stall,
-            runtime_reason=runtime_reason,
-        )
-    return plain_wait()
+    return _escalate_unobservable_wait(
+        runtime, task, record, records, payload, attempt_id,
+        kind=kind, now=now, ceiling=stall, runtime_reason=runtime_reason,
+    ) or plain_wait()
 
 
 def _escalate_unobservable_wait(
     runtime: Any,
     task: dict[str, Any],
     record: DispatcherRecord,
+    records: dict[str, DispatcherRecord],
+    payload: dict[str, Any],
     attempt_id: str,
     *,
     kind: str,
-    seconds: int,
+    now: float,
     ceiling: int,
-    runtime_reason: str = "",
-) -> dict[str, Any]:
-    """Escalate an unobservable head to the operator without touching it.
-
-    The guard refuses to kill what nothing could read, so this bounds the wait instead: past the role's
-    ceiling, one durable comment per wait cycle and a degraded outcome. A head that answers again earns
-    a verdict and the ordinary table takes over.
-    """
+    runtime_reason: str,
+) -> dict[str, Any] | None:
+    """After the role's wait ceiling, escalate once per wait without touching the head."""
+    waiting_since = float(getattr(record, f"{kind}_waiting_since") or 0.0)
+    if not waiting_since:
+        setattr(record, f"{kind}_waiting_since", now)
+        runtime.save_records(payload, records)
+        return None
+    if now - waiting_since < ceiling:
+        return None
+    # An exit can surface or the ceiling can change during one wait. Keep the request
+    # payload stable and put the current evidence and timings in the tick outcome.
+    seconds = int(now - waiting_since)
     ref = task["ref"]
-    detail = f"; {runtime_reason}" if runtime_reason else ""
     runtime.writer.comment(
         role="dispatcher",
         actor=runtime.owner,
         reference=ref,
         body=(
-            f"Dispatcher wait watchdog ({kind}): nothing could observe this head for "
-            f"{seconds}s (outer ceiling {ceiling}s) -- no readable heartbeat and no "
-            f"provider answer{detail}. The head was NOT stopped or replaced: no "
-            "evidence earned that. Escalating to the operator; the card keeps "
-            "waiting until someone looks or the head becomes observable again."
+            f"Dispatcher wait watchdog ({kind}): the wait reached its outer ceiling. "
+            "The head was NOT stopped or replaced. The card is still waiting. "
+            "Please check the recorded run and the live process before intervening."
         ),
         request_id=_attempt_request_id(
             record.attempt_id or attempt_id,
-            f"{kind}-unobserved-wait",
+            f"{kind}-wait-ceiling",
             ref,
-            _wait_cycle_token(record),
+            _request_token(f"wait@{waiting_since}"),
         ),
     )
     return _wait_outcome(
@@ -534,8 +536,8 @@ def _escalate_unobservable_wait(
         attempt_id=attempt_id,
         action=f"{kind}-unobserved-wait-escalated",
         reason=(
-            f"nothing could observe the head for {seconds}s "
-            f"(ceiling {ceiling}s); escalated to the operator, head untouched"
+            f"waited {seconds}s (ceiling {ceiling}s), escalated to the operator, head untouched. "
+            f"{runtime_reason or 'No observation available'}"
         ),
     )
 

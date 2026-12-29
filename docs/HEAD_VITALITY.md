@@ -90,9 +90,10 @@ through `CommandHostRuntime.head_run_end` over the run's directory under `<data>
 
 Two consumers, same tick:
 
-- worker wait tick: `DispatcherRecord.worker_launch_boot` is stamped with the launch intent. A proven
-  end replaces the `pid_heartbeat` snapshot with `Process=Dead`, so the verdict is `Dead` and the
-  ordinary respawn runs: workspace, branch and report round kept, no Blocked;
+- worker and reviewer wait ticks: `DispatcherRecord.worker_launch_boot` and `review_launch_boot` are
+  stamped with the role's launch intent. A proven end replaces the `pid_heartbeat` snapshot with
+  `Process=Dead`, so the verdict is `Dead` and the role's ordinary respawn runs: workspace, branch and
+  report round kept, no Blocked;
 - observer: `ObserverRecord.launched_boot` is stamped at launch. A proven end reads as a dead head
   (`pid_known`), so the fence says `observer_head_dead` and the reconcile relaunches on the same
   tick. While the head has not written its identity inside its launch grace, the reconcile reports
@@ -423,7 +424,7 @@ details are in [Protocols](protocols/delivery.md#provider-failure-of-a-heads-tur
 | `SuspectedStall` | At most one idempotent nudge: per round generation for a worker (report), per review head run for a reviewer (verdict). Then visible degradation (`{kind}-stall-suspected`). Never destructive. |
 | `ConfirmedStall` | The same one nudge if not yet spent, else `dispatch.wait_vitality._trigger_wait_watchdog` → respawn once → escalate to Blocked. |
 | `Dead` | Reclaim via `dispatch.wait_vitality._trigger_wait_watchdog`. |
-| No episode / `Unverifiable`, ceiling elapsed | Operator escalation, head untouched (`_escalate_unobservable_wait`): one idempotent durable comment naming the evidence gap and a degraded `{kind}-unobserved-wait-escalated` outcome. Before that, an authoritative deterministic refusal seen `deterministic_refusal_limit` times escalates without waiting for the ceiling. |
+| No episode / `Unverifiable`, ceiling elapsed | Operator escalation, head untouched (`_escalate_unobservable_wait`): one durable comment per wait (keyed by the start of the wait) with a fixed text, and a degraded `{kind}-unobserved-wait-escalated` outcome whose reason carries the evidence, the time waited and the ceiling. Before that, an authoritative deterministic refusal seen `deterministic_refusal_limit` times escalates without waiting for the ceiling. |
 
 ### Stale round record
 
@@ -439,7 +440,10 @@ The round is stale when either rule holds:
 - `estimate`: elapsed exceeds `ESTIMATE_FACTOR` (2) times the card's effective estimate;
 - `quiet`: the checkout is readable, the verdict is `HealthyActive`, `HealthyQuiet` or `SuspectedStall`,
   and nothing changed (commit or file) for `UMMANU_STALE_ROUND_QUIET_MINUTES` (default 30), counted no
-  earlier than the round start.
+  earlier than the round start or the latest resume from a freeze.
+
+A freeze stops the elapsed clock and restarts the quiet window on resume. Work before the freeze still
+counts against the estimate. A drain lets the worker continue, so both clocks keep running.
 
 The first stale tick of a round writes one dispatcher comment starting `Stale round:` with the rule,
 elapsed time, estimate, commits, diff size and last change, through `TaskWriter.stale_round`. The same

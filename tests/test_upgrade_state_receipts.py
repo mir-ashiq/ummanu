@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -145,6 +147,138 @@ class StateReceiptFixture(unittest.TestCase):
         return target[len(f"{self.product}[") : -1]
 
 
+@unittest.skipIf(os.geteuid() == 0, "the fixture checkout must belong to an account that is not root")
+class RootRunTests(StateReceiptFixture):
+    """A root caller whose checkout belongs to another account; `runuser` is recorded and then stripped."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._git("clone", "--quiet", str(self.product), str(self.root / "upstream"))
+        self._git("remote", "add", "origin", str(self.root / "upstream"))
+        self.crossed: list[list[str]] = []
+
+        def run_isolated(argv, *args, **kwargs):
+            self.assertEqual(argv[:5], ["runuser", "--user", "operator", "--", "env"])
+            program = next(part for part in argv if part == "git" or part.endswith("/python"))
+            command = argv[argv.index(program) :]
+            self.crossed.append(command)
+            if "pip" in command:
+                return subprocess.CompletedProcess(argv, self.pip_status, "", "")
+            return subprocess.run(command, check=False, capture_output=True, text=True)
+
+        self.pip_status = 0
+        self.as_caller = upgrade_checkout._proc.run
+        self.enterContext(mock.patch.object(upgrade_checkout._proc, "run_isolated", side_effect=run_isolated))
+        self.enterContext(mock.patch.object(upgrade_checkout.os, "getuid", return_value=0))
+        account = SimpleNamespace(pw_name="operator")
+        self.enterContext(mock.patch("ummanu.state_repo.pwd.getpwuid", return_value=account))
+
+    def release(self) -> str:
+        """A commit upstream that adds a directory."""
+        upstream = self.root / "upstream"
+        (upstream / "added").mkdir()
+        (upstream / "added" / "file").write_text("new\n", encoding="utf-8")
+        for args in (
+            ("add", "-A"),
+            ("-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", "B"),
+        ):
+            subprocess.run(["git", "-C", str(upstream), *args], check=True, capture_output=True)
+        return subprocess.run(
+            ["git", "-C", str(upstream), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def test_every_git_call_of_a_pull_runs_as_the_owner(self) -> None:
+        released = self.release()
+
+        with mock.patch.object(upgrade_checkout, "require_entrypoint"):
+            result = upgrade_checkout.step_pull(self.context(pull=True))
+
+        self.assertEqual(result.status, "changed", result.detail)
+        self.assertEqual(self._git("rev-parse", "HEAD"), released)
+        self.assertIn("merge", {part for command in self.crossed for part in command})
+        self.as_caller.assert_not_called()
+
+    def test_pip_runs_as_the_owner_and_its_failure_fails_the_step(self) -> None:
+        installed = upgrade_dependencies.step_dependencies(self.context())
+        self.dependency_receipt().unlink()
+        self.pip_status = 1
+        failed = upgrade_dependencies.step_dependencies(self.context())
+
+        self.assertEqual(installed.status, "changed", installed.detail)
+        self.assertEqual((failed.status, failed.detail), ("failed", "pip install exited 1"))
+        self.assertEqual(len([command for command in self.crossed if "pip" in command]), 2)
+        self.assertEqual(self.installs, [])
+
+    def test_the_pulled_release_returns_the_checkout_before_it_reads_the_revision(self) -> None:
+        calls: list[str] = []
+        head = self._git("rev-parse", "HEAD")
+        marker = json.dumps({"before": "a" * 40, "after": head, "changed_paths": []})
+        report = SimpleNamespace(ok=True, instance_path=self.root / "instance" / "instance.yaml")
+        args = SimpleNamespace(
+            instance=str(self.root / "instance"),
+            product_root=str(self.product),
+            base_branch="main",
+            dry_run=False,
+            no_pull=True,
+            host_fixture=None,
+            json=False,
+        )
+        with (
+            mock.patch.dict(os.environ, {"UMMANU_UPGRADE_HANDOFF": marker}),
+            mock.patch.object(upgrade, "validate_instance", return_value=report),
+            mock.patch.object(upgrade, "resolve_runtime_owner", return_value=("operator", self.root)),
+            mock.patch.object(upgrade, "return_to_owner", side_effect=lambda root: calls.append(str(root))),
+            mock.patch.object(upgrade, "_git", side_effect=lambda root, args: calls.append(args[0]) or head),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            upgrade.run_upgrade(args)
+
+        self.assertEqual(calls[:2], [str(self.product), "rev-parse"])
+
+    def test_root_stays_root_when_another_account_owns_a_written_path(self) -> None:
+        foreign = Path("/")
+        self.assertNotEqual(foreign.stat().st_uid, self.product.stat().st_uid)
+
+        upgrade_checkout._git(self.product, ["status"], writes=(foreign,))
+
+        self.assertEqual(self.crossed, [])
+        self.as_caller.assert_called_once()
+
+    def test_a_pull_returns_what_an_earlier_root_run_left(self) -> None:
+        (self.product / "left").mkdir()
+        (self.product / "left" / "file").write_text("", encoding="utf-8")
+        (self.product / "left" / "link").symlink_to("/etc/passwd")
+        (self.product / "left" / "vanished").write_text("", encoding="utf-8")
+        (self.product / ".git" / "lock").write_text("", encoding="utf-8")
+        (self.product / "outside").write_text("", encoding="utf-8")
+        os.link(self.product / "outside", self.product / "other-name")
+        real_stat = os.stat
+
+        def root_owned(path, *args, **kwargs):
+            if path == "vanished":
+                raise FileNotFoundError(path)
+            info = real_stat(path, *args, **kwargs)
+            if path not in ("left", "file", "link", "lock", "outside", "other-name"):
+                return info
+            fields = {name: getattr(info, name) for name in ("st_mode", "st_nlink", "st_dev", "st_ino")}
+            return SimpleNamespace(st_uid=0, **fields)
+
+        with (
+            mock.patch.object(upgrade_checkout.os, "stat", side_effect=root_owned),
+            mock.patch.object(upgrade_checkout.os, "chown") as chown,
+        ):
+            upgrade_checkout.step_pull(self.context(dry_run=True))
+            dry_run = {call.args[0] for call in chown.call_args_list}
+            upgrade_checkout.step_pull(self.context())
+
+        self.assertEqual(dry_run, {"lock"})
+        self.assertEqual({call.args[0] for call in chown.call_args_list}, {"left", "file", "link", "lock"})
+        owner = self.product.stat()
+        for call in chown.call_args_list:
+            self.assertEqual(call.args[1:], (owner.st_uid, owner.st_gid))
+            self.assertIs(call.kwargs["follow_symlinks"], False)
+
+
 class DependencyReceiptTests(StateReceiptFixture):
     def test_first_run_installs_once_writes_the_receipt_and_the_repeat_is_unchanged(self) -> None:
         first = upgrade_dependencies.step_dependencies(self.context())
@@ -241,6 +375,25 @@ class DependencyReceiptTests(StateReceiptFixture):
 
         self.assertEqual(result.status, "failed")
         self.assertFalse(self.dependency_receipt().exists())
+
+    def test_a_failed_install_is_repeated_after_a_return_to_the_earlier_release(self) -> None:
+        real_run = upgrade_checkout._proc.run.side_effect
+        upgrade_dependencies.step_dependencies(self.context())
+        self.move_checkout("pyproject.toml", PYPROJECT.replace("NUMPY", "2.4.7"))
+
+        def run(argv, *args, **kwargs):
+            if list(argv[1:4]) == ["-m", "pip", "install"]:
+                raise subprocess.CalledProcessError(1, argv)
+            return real_run(argv, *args, **kwargs)
+
+        with mock.patch.object(upgrade_checkout._proc, "run", side_effect=run):
+            failed = upgrade_dependencies.step_dependencies(self.context())
+        self._git("reset", "--quiet", "--hard", "HEAD~1")
+        returned = upgrade_dependencies.step_dependencies(self.context())
+
+        self.assertEqual(failed.status, "failed")
+        self.assertEqual(returned.status, "changed", returned.detail)
+        self.assertEqual(len(self.installs), 2)
 
     def test_hostile_receipts_mean_install_never_an_exception(self) -> None:
         venv = str((self.product / ".venv").resolve())
@@ -340,8 +493,32 @@ class MemoryReceiptTests(StateReceiptFixture):
 
         result = upgrade_services.step_memory(self.context())
 
-        self.assertEqual(result.status, "unchanged", result.detail)
+        # The unit file differs, the model it stands for does not.
+        self.assertIn("unit sha256", result.detail)
+        self.assertNotIn("memory model", result.detail)
         self.assertIn(f"model {DEFAULT_MODEL}", result.detail)
+
+    def test_a_unit_an_interrupted_upgrade_rewrote_restarts_the_service_once(self) -> None:
+        upgrade_services.step_memory(self.context())
+        self.units.files[MEMORY_UNIT] += b"Environment=MEMORY_THREADS=2\n"
+        self.units.calls.clear()
+
+        rerun = upgrade_services.step_memory(self.context())
+
+        self.assertEqual(rerun.status, "changed", rerun.detail)
+        self.assertIn("unit sha256", rerun.detail)
+        self.assertEqual(upgrade_services.step_memory(self.context()).status, "unchanged")
+        self.assertEqual(self.units.calls, [("restart", MEMORY_UNIT)])
+
+    def test_a_receipt_from_before_the_unit_digest_is_still_current(self) -> None:
+        upgrade_services.step_memory(self.context())
+        receipt = json.loads(self.memory_receipt().read_text(encoding="utf-8"))
+        del receipt["inputs"]["unit_sha256"]
+        self._plant(json.dumps(receipt))
+
+        result = upgrade_services.step_memory(self.context())
+
+        self.assertEqual(result.status, "unchanged", result.detail)
 
     def test_a_changed_memory_pack_digest_restarts_the_service(self) -> None:
         upgrade_services.step_memory(self.context())

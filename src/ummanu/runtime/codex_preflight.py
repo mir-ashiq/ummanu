@@ -8,6 +8,8 @@ Fan-out telemetry: `docs/protocols/dispatcher.md` "Codex provider-internal fan-o
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -18,7 +20,7 @@ import stat
 import subprocess
 import tempfile
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -229,10 +231,31 @@ def ensure_codex_workspace_trusted(
     path held at another trust level is refused, never overwritten.
     """
     config_path = config or Path(codex_home(profile)) / CODEX_CONFIG_FILE
+    targets = codex_trust_paths(workspace)
+    try:
+        with _locked_directory(config_path.parent):  # another launch adds its own paths to the same file
+            _record_codex_trust(config_path, targets)
+    except OSError as exc:
+        raise CodexPreflightError(f"cannot lock codex config {config_path}: {exc}") from None
+
+
+@contextlib.contextmanager
+def _locked_directory(path: Path) -> Iterator[None]:
+    """`ummanu._fsutil.directory_lock`, which this module may not import."""
+    path.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _record_codex_trust(config_path: Path, targets: list[str]) -> None:
     text = _read_codex_config(config_path)
     projects = _codex_config_projects(text, config_path)
     additions: list[str] = []
-    for target in codex_trust_paths(workspace):
+    for target in targets:
         entry = projects.get(target)
         if entry is None:
             additions.append(target)

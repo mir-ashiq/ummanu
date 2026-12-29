@@ -130,15 +130,11 @@ identity has the installation-wide read needed for this safety check; do not pas
 scope to obtain access:
 
 - **near-duplicate** (the same fact in other words) → skip it, do not write a second one.
-- **addition** (the same subject, new detail) → rewrite the existing file more fully.
-- **conflict** (the new one contradicts the old, the old is stale) → **supersede**: keep one card with the
-  current state, put `supersedes: <old-slug>` in the frontmatter and **delete the old** `.md`. Do not
-  explain in the new card's body what came before.
-- **a cluster on one topic** (several neighbouring cards about one subsystem, not in conflict, just
-  accumulated piecemeal) plus a new fact about the same subsystem → do not add another one, compress:
-  rewrite one card so it covers the whole cluster, list the old slugs in `supersedes:` and delete the rest
-  of the cluster. Only start a separate new card if the fact is about a different aspect of the system
-  rather than another detail of what is already described.
+- For an addition, write a fuller card under a new slug and supersede the old card.
+- For a conflict, keep the current state in a new card and supersede the stale card. Leave the history
+  out of the body.
+- For a cluster about one subject, fold the new detail and the existing cards into one new card.
+  Supersede all the cards it replaces. Start a separate card for a different aspect of the system.
 - **new** → a new file.
 
 ### 4. Write the fact into the canon
@@ -172,16 +168,16 @@ python3 -P -m ummanu automations curator memory-write \
 - `--file` is the temporary file. Metadata goes in the file's frontmatter (`tags`, `source`, `pinned`,
   `supersedes`) or in flags (`--tags`, `--pinned`, `--supersedes <old-slug>`, `--source`); flags override
   the frontmatter. `created` defaults to today.
-- For a conflict or a cluster compression (step 3), pass `--supersedes <old-slug>` (comma-separated for
-  several): the helper writes the new card and removes the old ones.
+- To replace cards, pass `--supersedes <old-slug>` (comma-separated for several) or set `supersedes` in the
+  frontmatter. The helper writes the new card and removes the old ones together.
 
 `created` is the date of the turn in the batch. `source` is the head and the first 8 characters of the
 session id; for a fact taken from personal memory, use the source file name instead of a session id.
 `pinned: true` is only for the always-important.
 
-The helper is two-phase and idempotent: it calls `ummanu memory propose` and `commit`, which place the
-fact under `state/memory/facts/<scope>/<slug>.md` in the instance repository and commit only
-`state/memory` under the shared writer lock. You run no manual Git; the protocol makes the commit.
+The helper calls `ummanu memory propose` and `commit` under the writer protocol. A retry with the same
+input can reuse a proposal. An identical stored card counts as written. If the slug holds different
+content, resolve the conflict before advancing the watermark.
 
 Secrets never go into the canon. Harvest already redacts, but if you see a raw key in the text, do not
 carry it over — refer to it by name and location instead.

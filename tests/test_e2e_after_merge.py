@@ -37,7 +37,7 @@ from ummanu.dispatch.state import new_attempt_id, now_rfc3339
 from ummanu.dispatch.types import HostError
 from ummanu.po.store import PoStore
 from ummanu.sprints import SprintReader, SprintWriter
-from ummanu.tasks import TaskError, is_significant_card_event
+from ummanu.tasks import TaskError, TaskWriter, is_significant_card_event
 from ummanu.webproto.sprint_waits import card_waits
 
 SPRINT = "sprint:1031"
@@ -218,6 +218,18 @@ class AfterMergeFixture(E2eStageFixture):
         self.start_dispatcher()
         self.merged_at = 1_700_000_000.0
         self.number = 9000
+
+    def cards_read(self) -> list[str]:
+        """Every card one after-merge pass reads by itself."""
+        native, read = type(self.reader).show, []
+
+        def show(reader: Any, reference: str, **options: Any) -> dict[str, Any]:
+            read.append(reference)
+            return native(reader, reference, **options)
+
+        with mock.patch.object(type(self.reader), "show", show):
+            self.am_tick(self._runtime())
+        return read
 
     def retain_done(self, *refs):
         """Native retention of actual old Done episodes, preserving their card type/audit."""
@@ -1095,6 +1107,52 @@ class BudgetTests(AfterMergeFixture, unittest.TestCase):
         self.assertEqual(len(self.comments_on(decision["ref"], f"- {late} waits")), 1)
         self.assertFalse(any(e.event_class == "needs_owner" for e in OwnerEventStore(self.board.credentials).events()))
 
+    def test_a_card_that_merges_again_joins_the_same_decision_again(self) -> None:
+        self.spend_sprint(3)
+        self.three_merged_in_one_run()
+        self.am_tick()
+        [decision] = [card for card in self.reader.list() if card.get("type") == "decision"]
+        late = self.done_card()
+        self.on_main(_sha("d"), _sha("e"))
+        self.merge(late, _sha("d"))
+        self.am_tick()
+        self.board.move(self.board.key_of(decision["ref"]), "in_progress")
+        self.writer.complete(
+            role="po",
+            actor="po",
+            reference=decision["ref"],
+            kind="decision",
+            body="## Decision\n\nNo more runs.\n\n## How to verify\n\n`ummanu task show`\n",
+            request_id="po-complete",
+        )
+        self.am_tick()
+        self.assertEqual((self.mark(late)["state"], self.pending()), ("declined", []))
+
+        self.merge(late, _sha("e"))
+        for _ in range(3):
+            self.assertNotIn("e2e-after-merge-failed", [item["action"] for item in self.am_tick()])
+
+        joined = self.comments_on(decision["ref"], f"{late} (")
+        self.assertEqual([_sha("d") in joined[0], _sha("e") in joined[1], len(joined)], [True, True, 2])
+        self.assertEqual((self.mark(late)["state"], self.pending()), ("declined", []))
+
+    def test_a_store_that_failed_once_keeps_the_paid_run(self) -> None:
+        cards = self.three_merged_in_one_run()
+        real, failures = TaskWriter.create, [TaskError("backend_unavailable", "no", 1)]
+
+        def create(writer: TaskWriter, **fields: Any) -> dict[str, Any]:
+            if failures and fields.get("task_type") == "wait":
+                raise failures.pop()
+            return real(writer, **fields)
+
+        with mock.patch.object(TaskWriter, "create", create):
+            self.am_tick()
+            self.assertEqual(failures, [])
+            self.am_tick()
+        run = self.run_of(cards[-1])
+        self.assertEqual((bool(run.closing), bool(run.wait_ref)), (False, True))
+        self.assertEqual(len(self.host.dispatches), 1)
+
     def test_a_spent_sprint_budget_dispatches_nothing_and_names_every_covered_card(self) -> None:
         self.spend_sprint(3)
         cards = self.three_merged_in_one_run()
@@ -1259,6 +1317,27 @@ class OutcomeTests(AfterMergeFixture, unittest.TestCase):
         self.assertEqual(updated(), before)
         for card in cards:
             self.assertEqual(self.mark(card)["state"], f"red -> {hotfix['ref']}")
+
+    def test_a_finished_run_costs_later_passes_no_card_read(self) -> None:
+        for conclusion in ("success", "failure"):
+            with self.subTest(conclusion):
+                cards, run = self.run_to(conclusion)
+                self.am_tick()
+                self.assertEqual((run.acted, self.run_of(cards[-1]).git_ref_state), (True, "deleted"))
+                self.assertEqual(self.cards_read(), [])
+                self.retain_done(*cards)
+                self.assertEqual(self.cards_read(), [])
+
+    def test_a_red_mark_lost_after_the_run_ended_is_written_again(self) -> None:
+        cards, run = self.run_to("failure")
+        self.am_tick()
+        state = e2e_state(self.reader.show(cards[0]))
+        state.after_merge.state, state.after_merge.hotfix = "covered", ""
+        self.writer.record_e2e_state(role="dispatcher", actor="ummanu-pilot", reference=cards[0], state=state.text())
+
+        self.am_tick()
+
+        self.assertEqual(self.mark(cards[0])["state"], f"red -> {run.hotfix}")
 
     def test_a_replayed_red_outcome_cuts_no_second_hotfix(self) -> None:
         cards, run = self.run_to("failure")
@@ -1649,6 +1728,55 @@ class DispositionLifecycleTests(AfterMergeFixture, unittest.TestCase):
         normalized = normalize_board_card(rows[cards[-1]], rows[cards[-1]])
         self.assertEqual(json.loads(normalized["metadata"]["e2e"])["after_merge_runs"][0]["disposition_result"], receipt)
         self.assertTrue(any("E2E disposition" in c["text"] for c in normalize_board_card(rows[run.disposition], rows[run.disposition])["comments"]))
+
+    def test_a_settled_run_is_read_until_its_cards_are_told(self):
+        cards, _run = self.uncertain()
+        self.native_complete(cards[-1], "decline")
+        native = type(self.writer).comment
+
+        def comment(writer, **options):
+            if options["body"].startswith("PO operation"):
+                raise TaskError("backend_error", "board store went away", 1)
+            return native(writer, **options)
+
+        with mock.patch.object(type(self.writer), "comment", comment):
+            self.am_tick(self._runtime())
+        self.assertEqual(self.run_of(cards[-1]).disposition_result["status"], "settled")
+        self.assertEqual(self.comments_on(cards[0], ": settled;"), [])
+        self.assertNotEqual(self.cards_read(), [])
+        for ref in cards:
+            self.assertEqual(len(self.comments_on(ref, ": settled;")), 1)
+        self.assertEqual(self.cards_read(), [])
+
+    def test_a_board_restored_to_before_the_settlement_settles_again(self):
+        cards, run = self.uncertain()
+        before = {ref: e2e_state(self.reader.show(ref)).text() for ref in cards}
+        self.native_complete(cards[-1])
+        with mock.patch.object(e2e_after_merge, "_start", return_value=None):
+            self.am_tick(self._runtime())
+            self.assertEqual(self.run_of(cards[-1]).disposition_result["status"], "settled")
+            # The dispatcher's own state outlives a board recovered from an older checkpoint.
+            for ref, text in before.items():
+                self.writer.record_e2e_state(role="dispatcher", actor="ummanu-pilot", reference=ref, state=text)
+            self.assertIsNone(self.run_of(cards[-1]).disposition_result)
+            self.drop_queue()
+            with mock.patch.object(type(self.writer), "comment", side_effect=TaskError("backend_error", "gone", 1)):
+                self.am_tick(self._runtime())
+            # Settled again, but its cards were not told: the id saved before the restore does not count.
+            self.assertEqual(self.runtime.production_state.load()[e2e_after_merge.TOLD_KEY], [])
+            self.am_tick(self._runtime())
+            self.assertEqual(self.runtime.production_state.load()[e2e_after_merge.TOLD_KEY], [run.dispatch_id])
+        self.assertEqual(self.run_of(cards[-1]).dispatch_id, run.dispatch_id)
+        self.assertEqual(self.run_of(cards[-1]).disposition_result["status"], "settled")
+        self.assertEqual(sorted(self.pending()), sorted(cards))
+
+    def test_a_declined_hotfix_that_stays_blocked_is_not_read_again(self):
+        cards, run = self.uncertain(conclusion="failure", sprint="", count=1)
+        self.native_complete(cards[-1], "decline")
+        self.am_tick(self._runtime())
+        self.am_tick(self._runtime())
+        self.assertEqual(self.reader.show(run.hotfix)["state"], "blocked")
+        self.assertEqual(self.cards_read(), [])
 
     def test_follow_up_owns_red_route_then_its_done_settles_original_operation(self):
         cards, run = self.uncertain(conclusion="failure", sprint="", count=1)

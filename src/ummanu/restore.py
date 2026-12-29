@@ -92,6 +92,7 @@ from ummanu.board.po_queue_checkpoint import (
 )
 from ummanu.board.sprint_read import CURRENT_TASKS_FIELD
 from ummanu.board.sql_audit import SqlTaskAudit
+from ummanu.board.sql_rows import exported_moment
 from ummanu.board.task_routing import TaskMetadata
 from ummanu.config import DataDirError, instance_data_dir, validate_instance
 from ummanu.data import init_layout
@@ -289,6 +290,15 @@ def _import_normalized_board(data_dir: Path, *, client: SqlCardClient, instance:
     _require_card_snapshot(data_dir, cards, post_close)
     set_restore_phase(client, "order")
     _reconcile_restored_order(writer, cards, post_close, prefix)
+    # Last: every placement above stamps the card with the time of the restore. A card that was already
+    # here keeps its time: it may have moved since an earlier import.
+    client.restore_moved_at(
+        {
+            card["reference"]: exported_moment(card.get("date_moved"))
+            for card in ordered_cards
+            if card["reference"] not in existing
+        }
+    )
     set_restore_phase(client, "final_parity")
     actual = reader.restore_snapshot()
     _require_card_snapshot(data_dir, cards, actual)
@@ -732,6 +742,7 @@ def _restore_card_comments_batched(
             raise RestoreError(f"restored card disappeared before comment recovery: {reference}")
         task_id = restored_entity_number("task", current["id"], error=RestoreError)
         occurrences: dict[str, int] = {}
+        times = _restore_comment_times(card)
         for index, body in enumerate(_restore_comments(card)):
             occurrence = occurrences.get(body, 0)
             occurrences[body] = occurrence + 1
@@ -742,6 +753,7 @@ def _restore_card_comments_batched(
                     body,
                     occurrence,
                     f"{prefix}comment:{reference}:{index}",
+                    recorded_at=times[index],
                 )
             )
     restore_comments_batched(writer, intended)
@@ -1519,6 +1531,25 @@ def _restore_comments(card: dict[str, Any]) -> list[str]:
     return [str(comment["text"]) for comment in card.get("comments", [])]
 
 
+def _restore_comment_times(card: dict[str, Any]) -> list[str]:
+    """The exported time of each comment, never earlier than the one before it.
+
+    The board reads a history by time, so a gap or a step back would change its order. A comment without
+    a readable time takes the time of the one before it, and the first ones take the first known time.
+    With no known time at all every entry is empty, and the comments get the time of the restore.
+    """
+    known = [exported_moment(comment.get("ts")) for comment in card.get("comments", [])]
+    latest = next((moment for moment in known if moment is not None), None)
+    if latest is None:
+        return ["" for _ in known]
+    times = []
+    for moment in known:
+        if moment is not None and moment > latest:
+            latest = moment
+        times.append(latest.isoformat())
+    return times
+
+
 def _restore_position(card: dict[str, Any]) -> int | None:
     position = card.get("position")
     return position if isinstance(position, int) and position > 0 else None
@@ -1880,6 +1911,12 @@ def restore_postgres_backup(
         raise RestoreError(str(exc)) from None
 
 
+def _stored_card(card: dict[str, Any]) -> dict[str, Any]:
+    """The card without the heads its export derived from the installation's current defaults."""
+    derived = ("effective_head", "effective_review_head")
+    return {**card, "fields": {key: value for key, value in card["fields"].items() if key not in derived}}
+
+
 def _verify_postgres_normalized_parity(data_dir: Path, instance_dir: Path) -> None:
     expected_cards = _normalized_cards(data_dir)
     expected_sprints = _normalized_sprints(data_dir)
@@ -1917,7 +1954,7 @@ def _verify_postgres_normalized_parity(data_dir: Path, instance_dir: Path) -> No
             client.connection.close()
     by_ref = lambda rows: sorted(rows, key=lambda row: str(row.get("reference") or ""))
     if (
-        by_ref(actual_cards) != by_ref(expected_cards)
+        by_ref(map(_stored_card, actual_cards)) != by_ref(map(_stored_card, expected_cards))
         or by_ref(actual_sprints)
         != by_ref(
             [
