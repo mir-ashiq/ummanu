@@ -366,7 +366,7 @@ class RoundTripCase(SecretStoreCase):
             materialize={"target": "runtime-env"},
         )
 
-        # A rotation that repeats neither flag keeps the binding (#1108) and reports it.
+        # A rotation that repeats neither flag keeps the binding and reports it.
         rotated = set_secret(
             self.instance_dir,
             secret_id="service.token",
@@ -1981,6 +1981,90 @@ class SecretCliCase(SecretStoreCase):
         )
         self.assertEqual(code, 3)
         self.assertIn("no secret named", json.loads(out)["message"])
+
+    def test_set_without_flags_keeps_the_stored_binding_through_the_cli(self) -> None:
+        self.initialize()
+        source = Path(self.tmpdir.name) / "runtime.env"
+        source.write_text(LIVE_RUNTIME_ENV, encoding="utf-8")
+        target = Path(self.tmpdir.name) / "out" / "runtime.env"
+        code, _, _ = self.run_cli(
+            [
+                "secret",
+                "import",
+                "--instance",
+                str(self.instance_dir),
+                "--file",
+                str(source),
+                "--scope",
+                "installation",
+                "--purpose",
+                "board api",
+            ]
+        )
+        self.assertEqual(code, 0)
+        stored = {entry["id"]: entry for entry in list_secrets(self.instance_dir)}
+        binding = stored["example_api_token"]["materialize"]
+
+        # A rotation that repeats no binding flag keeps the stored binding and reports it.
+        code, out, _ = self.run_cli(
+            [
+                "secret",
+                "set",
+                "--instance",
+                str(self.instance_dir),
+                "--id",
+                "example_api_token",
+                "--scope",
+                "installation",
+                "--purpose",
+                "board api",
+                "--stdin",
+            ],
+            stdin=b"rotated-value",
+        )
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertFalse(report["created"])
+        self.assertEqual(report["environment"], "EXAMPLE_API_TOKEN")
+        self.assertEqual(report["materialize"], binding)
+        self.assertNotIn("rotated-value", out)
+
+        with mock.patch.dict(os.environ, {"UMMANU_RUNTIME_ENV_FILE": str(target)}):
+            code, _, _ = self.run_cli(["secret", "materialize", "--instance", str(self.instance_dir)])
+        self.assertEqual(code, 0)
+        self.assertIn("EXAMPLE_API_TOKEN=rotated-value", target.read_text(encoding="utf-8"))
+
+        # An explicit `--materialize none` removes the binding; the other secret's line keeps
+        # the file rewritten, so the removed variable leaves it.
+        code, out, _ = self.run_cli(
+            [
+                "secret",
+                "set",
+                "--instance",
+                str(self.instance_dir),
+                "--id",
+                "example_api_token",
+                "--scope",
+                "installation",
+                "--purpose",
+                "board api",
+                "--materialize",
+                "none",
+                "--stdin",
+            ],
+            stdin=b"third-value",
+        )
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertIsNone(report["materialize"])
+        self.assertEqual(report["environment"], "EXAMPLE_API_TOKEN")
+
+        with mock.patch.dict(os.environ, {"UMMANU_RUNTIME_ENV_FILE": str(target)}):
+            code, _, _ = self.run_cli(["secret", "materialize", "--instance", str(self.instance_dir)])
+        self.assertEqual(code, 0)
+        env_text = target.read_text(encoding="utf-8")
+        self.assertNotIn("EXAMPLE_API_TOKEN", env_text)
+        self.assertIn("EXAMPLE_API_USER=ummanu", env_text)
 
     def test_a_file_target_needs_its_path_on_the_command_line(self) -> None:
         self.initialize()

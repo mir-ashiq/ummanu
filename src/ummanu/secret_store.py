@@ -150,8 +150,7 @@ class Unset:
     """A flag the caller left out; an existing secret keeps its stored value for it."""
 
 
-# Passed by the CLI for `--environment`/`--materialize` flags that were not given, so a rotation
-# with `ummanu secret set --id ... --stdin` no longer drops the stored binding (#1108).
+# The CLI sends this when `--environment`/`--materialize` was not given.
 UNSET = Unset()
 
 
@@ -679,14 +678,11 @@ def set_secret(
         catalog = load_catalog(instance_dir)
         entries = {entry["id"]: dict(entry) for entry in catalog["secrets"]}
         existing = entries.get(secret_id)
-        # A flag the caller did not give keeps the stored value of an existing secret, so a
-        # rotation that repeats neither flag cannot drop the binding (#1108).
-        environment = existing.get("environment") if environment is UNSET and existing else (
-            None if environment is UNSET else environment
-        )
-        materialize = existing.get("materialize") if materialize is UNSET and existing else (
-            None if materialize is UNSET else materialize
-        )
+        stored_entry = existing or {}
+        if environment is UNSET:
+            environment = stored_entry.get("environment")
+        if materialize is UNSET:
+            materialize = stored_entry.get("materialize")
         environment = _clean_environment(environment)
         materialize = _clean_materialize(materialize)
         entries[secret_id] = _entry(

@@ -77,9 +77,17 @@ def add_secret_subcommands(subparsers) -> None:
     set_command.add_argument("--id", required=True, dest="secret_id")
     set_command.add_argument("--scope", required=True, help="'installation' or 'project:<id>'")
     set_command.add_argument("--purpose", required=True)
-    set_command.add_argument("--environment", help="environment variable this value materializes into")
-    # Not given keeps the binding of an existing secret; `--materialize none` removes it.
-    _add_target_arguments(set_command, "where this value materializes", default=None)
+    set_command.add_argument(
+        "--environment",
+        help="environment variable this value materializes into; for an existing secret, leave "
+        "the flag out to keep the stored one",
+    )
+    _add_target_arguments(
+        set_command,
+        "where this value materializes; for an existing secret, leave the flag out to keep "
+        "the stored binding",
+        default=None,
+    )
     source = set_command.add_mutually_exclusive_group(required=True)
     source.add_argument("--file", help="read the value from this file")
     source.add_argument("--stdin", action="store_true", help="read the value from standard input")
