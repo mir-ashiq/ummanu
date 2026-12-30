@@ -136,8 +136,8 @@ For an existing secret, `--environment` and `--materialize` flags that are not g
 values, so `secret set --id ... --stdin` rotates a value without repeating the binding; the command
 prints the binding in force afterwards. An explicit `--materialize none` removes the binding, and the
 variable leaves the env file at the next `secret materialize` while another secret still writes that
-file. `secret materialize` rewrites only files that still have a binding, so once the last binding to
-a file is removed the stale line stays in it until the operator deletes the file or that line.
+file; once it was the file's last binding the stale line stays in it, as with a removed secret, until
+the operator deletes the file or that line.
 
 Host `runtime.env` uses a single-line subset of systemd `EnvironmentFile` syntax. The installer
 and role launchers decode the same values as systemd: interior spaces and `#` in unquoted values

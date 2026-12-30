@@ -400,8 +400,8 @@ class RoundTripCase(SecretStoreCase):
         self.assertEqual(rotated.environment, "SERVICE_TOKEN")
         self.assertEqual(rotated.materialize, {"target": "runtime-env", "order": 0})
 
-        materialize_secrets(self.instance_dir)
-        env_text = secret_store.role_env.runtime_env_path().read_text(encoding="utf-8")
+        env_path = materialize_secrets(self.instance_dir)[0].path
+        env_text = env_path.read_text(encoding="utf-8")
         self.assertIn("SERVICE_TOKEN=second-value", env_text)
 
     def test_rotating_a_value_with_materialize_none_removes_the_binding(self) -> None:
@@ -421,8 +421,7 @@ class RoundTripCase(SecretStoreCase):
                 environment=variable,
                 materialize={"target": "runtime-env"},
             )
-        materialize_secrets(self.instance_dir)
-        env_path = secret_store.role_env.runtime_env_path()
+        env_path = materialize_secrets(self.instance_dir)[0].path
         self.assertIn("SERVICE_TOKEN=first-value", env_path.read_text(encoding="utf-8"))
 
         rotated = set_secret(
@@ -2280,7 +2279,8 @@ class SecretCliCase(SecretStoreCase):
         self.assertEqual(report["materialize"], binding)
         self.assertNotIn("rotated-value", out)
 
-        with mock.patch.dict(os.environ, {"UMMANU_RUNTIME_ENV_FILE": str(target)}):
+        bound = {"UMMANU_INSTANCE": str(self.instance_dir), "UMMANU_RUNTIME_ENV_FILE": str(target)}
+        with mock.patch.dict(os.environ, bound):
             code, _, _ = self.run_cli(["secret", "materialize", "--instance", str(self.instance_dir)])
         self.assertEqual(code, 0)
         self.assertIn("EXAMPLE_API_TOKEN=rotated-value", target.read_text(encoding="utf-8"))
@@ -2310,7 +2310,7 @@ class SecretCliCase(SecretStoreCase):
         self.assertIsNone(report["materialize"])
         self.assertEqual(report["environment"], "EXAMPLE_API_TOKEN")
 
-        with mock.patch.dict(os.environ, {"UMMANU_RUNTIME_ENV_FILE": str(target)}):
+        with mock.patch.dict(os.environ, bound):
             code, _, _ = self.run_cli(["secret", "materialize", "--instance", str(self.instance_dir)])
         self.assertEqual(code, 0)
         env_text = target.read_text(encoding="utf-8")
