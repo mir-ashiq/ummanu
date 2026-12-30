@@ -1199,7 +1199,7 @@ def _env_value(entry: dict[str, Any], value: bytes) -> str:
 # `echo "$TOKEN" | ummanu secret set --stdin` stores the newline echo appends; the refusal names the
 # likely cause at `set` time instead of failing a later `materialize` or `recover` for the whole file.
 _STDIN_NEWLINE_HINT = (
-    "; a value piped in from echo ends in a newline — "
+    "; a value piped in from echo ends in a newline: "
     "use printf '%s' \"$VALUE\" | ummanu secret set --stdin instead"
 )
 

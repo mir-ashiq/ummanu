@@ -1307,8 +1307,8 @@ class MaterializeCase(EnvStoreCase):
         self.assertIn("newline", str(refused.exception))
         self.assertFalse(self.target.exists())
 
-        # A store from before that check — the value held with no binding, the binding added
-        # later — is still refused at materialization time, and the file is never written.
+        # A value that was stored without a binding and bound afterwards is still refused at
+        # materialization time, and the file is never written.
         set_secret(
             self.instance_dir,
             secret_id="app.key",
