@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 from ummanu._fsutil import held_lock
 from ummanu.board import owner_events, sprint_dod
 from ummanu.board.card_transitions import CardTransitionForbidden, card_transition
-from ummanu.board.models import IssueKind, IssuePriority
+from ummanu.board.models import CardState, IssueKind, IssuePriority, SprintState
 from ummanu.board.roles import Role
+from ummanu.board.sprint_admission import SprintAdmission
 from ummanu.board.sprint_close import (
     SprintCloseConflict,
     SprintCloseDecisions,
@@ -20,11 +21,12 @@ from ummanu.board.sprint_close import (
     SprintCloseSnapshot,
     SprintCloseTargets,
 )
-from ummanu.board.sprint_protocol.reservations import sprint_admission_lock, update_active_sprint_projects
+from ummanu.board.sprint_protocol.reservations import publish_sprint_reservations, sprint_admission_lock
 from ummanu.board.sprint_protocol.shared import (
     SPRINT_CLOSED,
     SPRINT_CLOSEOUT,
     SPRINT_REOPENED,
+    SprintCloseLocks,
     _close_archive_request_id,
     _close_step_request_id,
     _sql_atomic,
@@ -33,9 +35,79 @@ from ummanu.board.sprint_write import SprintMutationReceipt, SprintReopenIntent,
 from ummanu.board.task_protocol.rows import _digest, _now
 from ummanu.board.tick_snapshot import select_cards
 from ummanu.dispatch.cleanup_journal import CleanupJournal
+from ummanu.dispatch.ownership import LockWaitExpired, locks_in_order, reference_lock
 from ummanu.kernel.errors import TaskError
 from ummanu.sprint_observer import encode_observer
 from ummanu.tasks import TaskReader, TaskWriter
+
+#: How often a close starts over because a card arrived between two tries.
+_CLOSE_ATTEMPTS = 5
+
+
+def _already_closed(closes: list[dict[str, Any]], reference: str) -> TaskError:
+    """Names the last close on record; a sprint restored without its audit has none to name."""
+    recorded = ""
+    if closes:
+        last = closes[-1]
+        reason = str(last["payload"].get("reason") or "") or "not stated"
+        recorded = f" by {last['actor']['id']} (event {last['event_id']}, reason: {reason})"
+    return TaskError("closed", f"sprint {reference} is already closed{recorded}", 3)
+
+
+def _close_with_locks(writer: Any, reference: str, **close: Any) -> dict[str, Any]:
+    """Run the close with the file locks of its cards and issues taken before its transaction.
+
+    Every other writer takes its card's lock first and the board's advisory lock second. The
+    transaction names the locks it needs before it writes; a card that arrived since the last try
+    makes it name more.
+    """
+    held: SprintCloseLocks | None = None
+    for _attempt in range(_CLOSE_ATTEMPTS):
+        try:
+            with locks_in_order(_close_locks(writer, held)):
+                return writer._close_atomic(reference=reference, held=held, **close)
+        except SprintCloseLocks as needed:
+            held = needed
+        except LockWaitExpired as exc:
+            raise TaskError("backend_unavailable", str(exc), 1) from None
+    raise TaskError(
+        "backend_unavailable",
+        f"cards kept arriving in {reference} while it was being closed; nothing was written, "
+        "repeat the same request id",
+        1,
+    )
+
+
+def _close_locks(writer: Any, held: SprintCloseLocks | None) -> Iterator[tuple[str, Any]]:
+    if held is None:
+        return
+    for card in sorted(held.cards):
+        yield card, reference_lock(writer.data_dir, card)
+    if held.issues and writer.instance is not None:
+        transactions = writer._issue_store().transactions
+        for issue in sorted(held.issues):
+            yield issue, transactions.reference_lock(issue)
+
+
+def _require_close_locks(
+    targets: SprintCloseTargets, decisions: SprintCloseDecisions, held: SprintCloseLocks | None
+) -> None:
+    from ummanu.sprint_close import ALREADY_CLOSED, KEEP_OPEN
+
+    issues = (entry.ref for entry in decisions.issues if entry.verdict not in {KEEP_OPEN, ALREADY_CLOSED})
+    needed = SprintCloseLocks(frozenset((*targets.archive, *targets.remaining)), frozenset(issues))
+    if needed.missing(held):
+        raise needed
+
+
+def _require_staged_close_locks(document: dict[str, Any], held: SprintCloseLocks | None) -> None:
+    payload = (document.get("event") or {}).get("payload") or {}
+    try:
+        targets = SprintCloseTargets.from_document(payload.get("targets"))
+        decisions = SprintCloseDecisions.from_document(payload.get("decisions"))
+    except ValueError:
+        return  # `_run_close` refuses this document before it writes a card.
+    _require_close_locks(targets, decisions, held)
 
 
 class SprintLifecycleMixin:
@@ -62,10 +134,11 @@ class SprintLifecycleMixin:
         self._guard_observer_identity(role=role, actor=actor, reference=reference, request_id=request_id)
         # Admission before the SQL transaction and its advisory lock, the order create takes them in.
         with sprint_admission_lock(self.data_dir):
-            closed = self._close_atomic(
+            closed = _close_with_locks(
+                self,
+                reference,
                 role=role,
                 actor=actor,
-                reference=reference,
                 decisions=decisions,
                 request_id=request_id,
                 reason=reason,
@@ -87,6 +160,7 @@ class SprintLifecycleMixin:
     def _close_atomic(
         self,
         *,
+        held: SprintCloseLocks | None,
         role: str,
         actor: str,
         reference: str,
@@ -102,6 +176,8 @@ class SprintLifecycleMixin:
         intent = SprintCloseIntent(Role(role), actor, reference)
         intent_document = intent.to_document()
         with self.transactions.reference_lock(reference) as lock, held_lock(lock):
+            # Before the cards are read: a card created meanwhile is either among them or refused.
+            self.audit.hold_requests()
             document, committed = self.transactions.existing(
                 request_id,
                 kind=SPRINT_CLOSED,
@@ -111,12 +187,17 @@ class SprintLifecycleMixin:
                 self._check_completed_close(committed, offered, reason=reason, closeout=closeout)
                 return self._close_result(committed)
             if document is not None:
+                _require_staged_close_locks(document, held)
                 self._check_staged_decisions(document, offered)
                 self._check_staged_closeout(document, reason=reason, closeout=closeout)
             if document is None:
                 from ummanu.sprint_close import plan_close_decisions
 
                 sprint_document = self.reader.show(reference, include_cards=False)
+                if sprint_document["status"] == SprintState.CLOSED.value:
+                    raise _already_closed(
+                        self.audit.events(reference=reference, kind=SPRINT_CLOSED), reference
+                    )
                 sprint = SprintCloseSnapshot.from_document(sprint_document)
                 targets = self._close_targets(sprint)
                 plan = plan_close_decisions(
@@ -126,10 +207,17 @@ class SprintLifecycleMixin:
                     states=targets.remaining_state_map,
                     issue_states=self._declared_issue_states(list(sprint.issues)),
                 )
+                _require_close_locks(targets, plan, held)
                 self._check_close_decisions_are_writable(plan, role=role, states=targets.remaining_state_map)
                 dod_unmet = self._unmet_dod_at_close(sprint_document, role=role)
                 closeout_plan = self._plan_closeout(
-                    sprint, plan, actor=actor, reason=reason, closeout=closeout, dod=sprint_document["dod"]
+                    sprint,
+                    plan,
+                    actor=actor,
+                    reason=reason,
+                    closeout=closeout,
+                    dod=sprint_document["dod"],
+                    request_id=request_id,
                 )
                 event = self._event(
                     SPRINT_CLOSED,
@@ -377,13 +465,14 @@ class SprintLifecycleMixin:
         reason: str,
         closeout: str,
         dod: dict[str, Any],
+        request_id: str,
     ) -> SprintCloseoutPlan | None:
         """Freeze the closeout this close will write, before the transaction opens."""
         if not str(closeout or "").strip():
             return None
         from ummanu.sprint_close import closeout_document, closeout_path
 
-        document = closeout_path(sprint.ref, day=_now()[:10])
+        document = closeout_path(sprint.ref, day=_now()[:10], request_id=request_id)
         text = closeout_document(
             reference=sprint.ref,
             goal=sprint.goal,
@@ -450,8 +539,8 @@ class SprintLifecycleMixin:
     ) -> None:
         """Refuse the whole plan before any write if one step of it cannot happen.
 
-        Each card disposition must be a `card_transition` edge of the closing role, and no card may have
-        live dispatcher work.
+        Each card disposition must be a `card_transition` edge of the closing role, no card may leave
+        Post-merge CI by a close, and none may have live dispatcher work.
         """
         from ummanu.sprint_close import ALREADY_CLOSED, ALREADY_MOVED, DISPOSITION_TARGETS, KEEP_OPEN
 
@@ -465,21 +554,33 @@ class SprintLifecycleMixin:
         if not plan.cards:
             return
         forbidden = []
+        watched = []
         for entry in plan.cards:
             target = "" if entry.verdict == ALREADY_MOVED else DISPOSITION_TARGETS[entry.verdict]
             source = str(states.get(entry.ref) or "")
             if not target or source == target:
                 continue
+            named = f"{entry.ref} (in {source or 'an unknown column'}, {entry.verdict})"
+            # The table holds the Post-merge CI exit only for `task dispose-post-merge`.
+            if source == CardState.POST_MERGE_CI:
+                watched.append(named)
+                continue
             try:
                 card_transition(role, source, target)
             except (CardTransitionForbidden, ValueError):
-                forbidden.append(f"{entry.ref} (in {source or 'an unknown column'}, {entry.verdict})")
-        if forbidden:
+                forbidden.append(named)
+        if forbidden or watched:
+            hints = []
+            if forbidden:
+                hints.append("decide it with `task decide` (or move it) before closing")
+            if watched:
+                hints.append(
+                    "a card in Post-merge CI leaves it on a green result; close a non-green one with "
+                    "`task dispose-post-merge` first"
+                )
             raise TaskError(
                 "close_plan_forbidden",
-                f"a {role} close cannot move "
-                + ", ".join(forbidden)
-                + "; decide it with `task decide` (or move it) before closing",
+                f"a {role} close cannot move {', '.join(forbidden + watched)}; {'; '.join(hints)}",
                 3,
             )
         writer = TaskWriter(self.client, data_dir=self.data_dir)
@@ -566,7 +667,8 @@ class SprintLifecycleMixin:
             raise TaskError(
                 "audit_pending", "sprint close is pending repair; retry with the same request id", 4
             ) from None
-        update_active_sprint_projects(self.data_dir, self.reader.show(str(event["ref"]), include_cards=False))
+        closed = SprintAdmission.from_document(self.reader.show(str(event["ref"]), include_cards=False))
+        publish_sprint_reservations(self.client, self.data_dir, self.reader, closed)
         return self._close_result(event)
 
     def _close_declared_issues(
@@ -969,7 +1071,7 @@ class SprintLifecycleMixin:
             event["backend"]["revision"] = "updated_at:" + (sprint.updated_at or "unknown")
             self.transactions.save(document)
             self.transactions.complete(document)
-            update_active_sprint_projects(self.data_dir, sprint.admission())
+            publish_sprint_reservations(self.client, self.data_dir, self.reader, sprint.admission())
             return SprintMutationReceipt(SPRINT_REOPENED, str(event["event_id"])).to_document(sprint_document)
         except TaskError:
             raise

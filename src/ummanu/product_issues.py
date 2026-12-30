@@ -15,10 +15,11 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from ummanu._fsutil import file_lock, held_lock
+from ummanu._fsutil import file_lock
 from ummanu.board.backend import entity_id
 from ummanu.board.models import META_ISSUE_GITHUB, GitHubIssueLink, IssueCloseReason, IssueKind, IssuePriority
 from ummanu.board.swimlanes import product_swimlane_id
+from ummanu.dispatch.ownership import _path_lock
 from ummanu.kernel.errors import TaskError
 from ummanu.kernel.identifiers import is_machine_id, machine_id_refusal
 from ummanu.tasks import (
@@ -303,10 +304,10 @@ class ProductIssueTransaction:
             pending = 1
         return {"ok": pending == 0, "pending": pending}
 
-    def reference_lock(self, reference: str):
-        self.directory.mkdir(parents=True, exist_ok=True)
+    def reference_lock(self, reference: str) -> contextlib.AbstractContextManager[None]:
+        """Hold one Product's or Issue's lock, reentrant in one thread; taken before a transaction."""
         digest = hashlib.sha256(reference.encode("utf-8")).hexdigest()
-        return open(self.directory / f".reference-{digest}.lock", "a+", encoding="utf-8")
+        return _path_lock(self.directory / f".reference-{digest}.lock")
 
     def save(self, document: dict[str, Any]) -> None:
         request_id = document.get("request_id")
@@ -593,6 +594,23 @@ class ProductIssueStore:
         product_id = product_id.removeprefix("product:")
         card, meta = self._find(f"product:{product_id}", PRODUCT_TYPE)
         return self._view(card, meta)
+
+    def require_active_product(self, product_id: str) -> None:
+        """Refuse an archived Product, and hold back an archive until the open transaction ends."""
+        state = self._hold_product(product_id, "KEY SHARE")
+        if state is None:
+            raise TaskError("not_found", f"product:{product_id} was not found", 2)
+        if state != "active":
+            raise TaskError(
+                "validation", f"product:{product_id} is archived; it takes no open issue and no sprint", 2
+            )
+
+    def _hold_product(self, product_id: str, lock: str) -> str | None:
+        """The Product's state, its row locked until the transaction ends; `UPDATE` and `KEY SHARE` exclude each other."""
+        rows = self.client._query(
+            f"SELECT state FROM products WHERE product_id = %s FOR {lock}", (product_id,)
+        )
+        return str(rows[0][0]) if rows else None
 
     def list_issues(
         self, *, product: str | None = None, include_closed: bool = False
@@ -980,7 +998,7 @@ class ProductIssueStore:
         finish = self._finish_for(kind)
         intent = staged["intent"]
         event = staged.get("event") if isinstance(staged.get("event"), dict) else {}
-        with self.transactions.reference_lock(str(event.get("ref") or "")) as lock, held_lock(lock):
+        with self.transactions.reference_lock(str(event.get("ref") or "")):
             document, completed = self.transactions.existing(request_id, kind=kind, intent=intent)
             if completed is not None:
                 return self._record_view(staged)
@@ -1007,7 +1025,7 @@ class ProductIssueStore:
             raise
         self._finish_for(str(document.get("kind") or ""))
         event = document.get("event") if isinstance(document.get("event"), dict) else {}
-        with self.transactions.reference_lock(str(event.get("ref") or "")) as lock, held_lock(lock):
+        with self.transactions.reference_lock(str(event.get("ref") or "")):
             if self.audit.committed_event(request_id) is not None:
                 raise TaskError("validation", "that request is already committed; retry it instead", 2)
             trace = self._backend_trace(document)
@@ -1101,7 +1119,7 @@ class ProductIssueStore:
             raise TaskError("validation", "product needs a title and a non-empty unique project set", 2)
         reference = f"product:{product_id}"
         request_id = request_id or str(uuid.uuid4())
-        with self.transactions.reference_lock(reference) as lock, held_lock(lock):
+        with self.transactions.reference_lock(reference):
             self._reject_other_pending_reference_operation(reference, request_id)
             self._reject_other_pending_typed_operation(reference, request_id)
             host = self._host()
@@ -1167,7 +1185,7 @@ class ProductIssueStore:
             raise TaskError("validation", "product edit requires a non-empty reason", 2)
         reference = f"product:{product_id}"
         request_id = request_id or str(uuid.uuid4())
-        with self.transactions.reference_lock(reference) as lock, held_lock(lock):
+        with self.transactions.reference_lock(reference):
             self._reject_other_pending_reference_operation(reference, request_id)
             self._reject_other_pending_typed_operation(reference, request_id)
             from ummanu.board.host import Replace
@@ -1226,7 +1244,7 @@ class ProductIssueStore:
             raise TaskError("validation", "product archive requires a non-empty reason", 2)
         reference = f"product:{product_id}"
         request_id = request_id or str(uuid.uuid4())
-        with self.transactions.reference_lock(reference) as lock, held_lock(lock):
+        with self.transactions.reference_lock(reference):
             self._reject_other_pending_reference_operation(reference, request_id)
             self._reject_other_pending_typed_operation(reference, request_id)
             from ummanu.board.host import TransitionRequest
@@ -1240,9 +1258,11 @@ class ProductIssueStore:
             current = host.read(EntityKind.PRODUCT, reference)
             if not isinstance(current, Product):
                 raise TaskError("validation", f"{reference} is not a Product", 2)
-            if known is None:
-                if current.state is not ProductState.ACTIVE:
-                    raise TaskError("closed", f"{reference} is already archived", 3)
+            if known is None and current.state is not ProductState.ACTIVE:
+                raise TaskError("closed", f"{reference} is already archived", 3)
+
+            def refuse_unsettled() -> None:
+                self._hold_product(product_id, "UPDATE")
                 open_issues = self.list_issues(product=product_id)
                 if open_issues:
                     raise TaskError(
@@ -1263,6 +1283,12 @@ class ProductIssueStore:
                     raise TaskError(
                         "validation", f"{reference} has a live sprint ({', '.join(live)}); close it first", 2
                     )
+
+            def archive() -> None:
+                if known is None:
+                    refuse_unsettled()
+                host.transition(operation)
+
             try:
                 operation = TransitionRequest(
                     EntityKind.PRODUCT,
@@ -1272,7 +1298,7 @@ class ProductIssueStore:
                     reason,
                     request_id=request_id,
                 )
-                self._host_mutation(lambda: host.transition(operation))
+                self._host_mutation(archive)
             except Exception as exc:  # noqa: BLE001 - normalize the host protocol at this boundary.
                 raise self._host_error(exc) from None
             return self.show_product(product_id)
@@ -1326,11 +1352,16 @@ class ProductIssueStore:
                 2,
             )
         reference = issue_reference(request_id)
-        with self.transactions.reference_lock(reference) as lock, held_lock(lock):
+        with self.transactions.reference_lock(reference):
             self._reject_other_pending_reference_operation(reference, request_id)
             self._reject_other_pending_typed_operation(reference, request_id)
             from ummanu.board.host import Create
             from ummanu.board.models import Actor, Issue, RelatedRefs
+
+            def create() -> None:
+                # The host reads the Product's state after this.
+                self._hold_product(product, "KEY SHARE")
+                host.create(operation)
 
             try:
                 host = self._host()
@@ -1349,7 +1380,7 @@ class ProductIssueStore:
                     RelatedRefs(related),
                     request_id=request_id,
                 )
-                self._host_mutation(lambda: host.create(operation))
+                self._host_mutation(create)
             except Exception as exc:  # noqa: BLE001 - normalize the host protocol at this boundary.
                 raise self._host_error(exc) from None
             return self.show_issue(reference)
@@ -1368,7 +1399,7 @@ class ProductIssueStore:
         if priority not in IssuePriority or not reason.strip():
             raise TaskError("validation", "priority update requires P0-P3 and a non-empty reason", 2)
         request_id = request_id or str(uuid.uuid4())
-        with self.transactions.reference_lock(reference) as lock, held_lock(lock):
+        with self.transactions.reference_lock(reference):
             self._reject_other_pending_reference_operation(reference, request_id)
             self._reject_other_pending_typed_operation(reference, request_id)
             from ummanu.board.host import Replace
@@ -1426,7 +1457,7 @@ class ProductIssueStore:
             raise TaskError("validation", "description append requires a non-empty block and reason", 2)
         request_id = request_id or str(uuid.uuid4())
         body_sha256 = _digest(body)
-        with self.transactions.reference_lock(reference) as lock, held_lock(lock):
+        with self.transactions.reference_lock(reference):
             self._reject_other_pending_reference_operation(reference, request_id)
             self._reject_other_pending_typed_operation(reference, request_id)
             from ummanu.board.host import DescriptionAppend, Replace
@@ -1494,7 +1525,7 @@ class ProductIssueStore:
             raise TaskError("validation", "description edit requires explicit text and a non-empty reason", 2)
         request_id = request_id or str(uuid.uuid4())
         description_sha256 = _digest(description)
-        with self.transactions.reference_lock(reference) as lock, held_lock(lock):
+        with self.transactions.reference_lock(reference):
             self._reject_other_pending_reference_operation(reference, request_id)
             self._reject_other_pending_typed_operation(reference, request_id)
             from ummanu.board.host import DescriptionEdit, Replace
@@ -1582,7 +1613,7 @@ class ProductIssueStore:
         if not reason.strip():
             raise TaskError("validation", "issue edit requires a non-empty reason", 2)
         request_id = request_id or str(uuid.uuid4())
-        with self.transactions.reference_lock(reference) as lock, held_lock(lock):
+        with self.transactions.reference_lock(reference):
             self._reject_other_pending_reference_operation(reference, request_id)
             self._reject_other_pending_typed_operation(reference, request_id)
             from ummanu.board.host import ISSUE_EDIT_FIELDS, FieldEdit, Replace
@@ -1648,7 +1679,7 @@ class ProductIssueStore:
         if not reason.strip():
             raise TaskError("validation", "issue reopen requires a non-empty reason", 2)
         request_id = request_id or str(uuid.uuid4())
-        with self.transactions.reference_lock(reference) as lock, held_lock(lock):
+        with self.transactions.reference_lock(reference):
             self._reject_other_pending_reference_operation(reference, request_id)
             self._reject_other_pending_typed_operation(reference, request_id)
             from ummanu.board.host import TransitionRequest
@@ -1665,6 +1696,12 @@ class ProductIssueStore:
                     existing = None
                 if existing is None:
                     raise TaskError("validation", "issue is not closed", 2)
+
+            def reopen() -> None:
+                if host.canon.event(request_id) is None:
+                    self.require_active_product(current.product_ref.removeprefix("product:"))
+                host.transition(operation)
+
             try:
                 operation = TransitionRequest(
                     EntityKind.ISSUE,
@@ -1674,7 +1711,7 @@ class ProductIssueStore:
                     reason,
                     request_id=request_id,
                 )
-                self._host_mutation(lambda: host.transition(operation))
+                self._host_mutation(reopen)
             except Exception as exc:  # noqa: BLE001 - normalize the host protocol at this boundary.
                 raise self._host_error(exc) from None
             return self.show_issue(reference)
@@ -1702,7 +1739,7 @@ class ProductIssueStore:
             raise TaskError(
                 "validation", "close reason must be one of: resolved, invalid, duplicate, wont_do", 2
             )
-        with self.transactions.reference_lock(reference) as lock, held_lock(lock):
+        with self.transactions.reference_lock(reference):
             self._reject_other_pending_reference_operation(reference, request_id)
             self._reject_other_pending_typed_operation(reference, request_id)
             from ummanu.board.host import TransitionRequest

@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from ummanu import state_repo
-from ummanu.board.migrate import migrate_instance
+from ummanu.board.migrate import SchemaAhead, migrate_instance
 from ummanu.board.provision import (
     provision as provision_board_store,
     verify_roles as verify_board_store_roles,
@@ -286,7 +286,9 @@ def step_host(context: UpgradeContext) -> StepResult:
         change.kind == "unit" and change.name.startswith(_component_unit_prefix(report, WEB_COMPONENT))
         for change in pending
     )
-    context.po_unit_changed = any(
+    # A PO process that restarted by itself before an owed reload came up on the old definition, while its
+    # receipt names the file on disk.
+    context.po_unit_changed = result.owed_reload or any(
         change.kind == "unit" and change.action == "update" and change.name == _po_unit(report)
         for change in pending
     )
@@ -296,9 +298,12 @@ def step_host(context: UpgradeContext) -> StepResult:
         if result.preserved_runtime_scopes
         else ""
     )
-    if not pending and not runtime_pending:
+    if not pending and not runtime_pending and not result.owed_reload:
         return StepResult("host", "unchanged", f"{len(result.changes)} resources reconciled" + preserved)
-    detail = ", ".join(f"{change.action} {change.name}" for change in [*pending, *runtime_pending])
+    actions = [f"{change.action} {change.name}" for change in [*pending, *runtime_pending]]
+    if result.owed_reload:
+        actions.append("daemon-reload")
+    detail = ", ".join(actions)
     if result.runtime_findings:
         detail += "; " + "; ".join(result.runtime_findings)
     detail += preserved
@@ -333,15 +338,20 @@ def step_board_store(context: UpgradeContext) -> StepResult:
 
     No `board-store.env` means no store to migrate, and the step is skipped. A file that is
     partial, unreadable, not private or on the snapshot export's path, or a store that does not answer,
-    fails the step: later steps restart services on that store.
+    fails the step: later steps restart services on that store. A store a later release migrated is left
+    as it is, so a rollback goes on to realign the services.
     Runs after `step_dependencies`, which installs the driver and Alembic.
     """
     path = store_path(context.instance_path)
     if not path.exists() and not path.is_symlink():
         return StepResult("board-store", "skipped", "no board-store.env; the board store is not configured")
+    current = "board store schema is already current"
     try:
         lifecycle = ensure_ignored(context.instance_path, dry_run=context.dry_run)
-        revisions = migrate_instance(context.instance_path, dry_run=context.dry_run)
+        try:
+            revisions = migrate_instance(context.instance_path, dry_run=context.dry_run)
+        except SchemaAhead as exc:
+            revisions, current = (), str(exc)
     except BoardStoreError as exc:
         return StepResult("board-store", "failed", str(exc))
     prefix = f"{lifecycle.render(dry_run=context.dry_run)}; " if lifecycle.changed else ""
@@ -353,7 +363,7 @@ def step_board_store(context: UpgradeContext) -> StepResult:
             else "changed"
             if lifecycle.changed
             else "unchanged",
-            f"{prefix}board store schema is already current",
+            f"{prefix}{current}",
         )
     listed = ", ".join(revisions)
     if context.dry_run:

@@ -1,9 +1,11 @@
+import base64
 import contextlib
 import copy
 import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -149,6 +151,26 @@ class InitCase(SecretStoreCase):
         self.assertIn("already initialized", str(caught.exception))
         self.assertEqual(self.store_state(), head)
         self.assertEqual((self.instance_dir / "secrets" / KEY_NAME).read_bytes(), key_before)
+
+    def test_init_refuses_when_any_part_of_a_store_remains(self) -> None:
+        self.initialize()
+        set_secret(self.instance_dir, secret_id="a.token", value=b"v", scope="installation", purpose="p", actor="t")
+        secrets = self.instance_dir / "secrets"
+        for lost in ((CATALOG_NAME, KEY_PARAMS_NAME), (KEY_PARAMS_NAME,), (CATALOG_NAME, KEY_PARAMS_NAME, KEY_NAME)):
+            with self.subTest(lost=lost):
+                kept = {name: (secrets / name).read_bytes() for name in lost}
+                for name in lost:
+                    (secrets / name).unlink()
+                before = self.store_state()
+                with self.assertRaises(SecretStoreStateError) as caught:
+                    initialize_store(self.instance_dir, phrase=self.phrase, actor="tester")
+                self.assertIn(f"incomplete: {', '.join(f'secrets/{n}' for n in lost if n != KEY_NAME)}", str(caught.exception))
+                self.assertEqual(self.store_state(), before)
+                finding = " ".join(secret_store.store_findings(self.instance_dir))
+                self.assertNotIn("secret init", finding)
+                for name, content in kept.items():
+                    (secrets / name).write_bytes(content)
+                (secrets / KEY_NAME).chmod(0o600)
 
 
 class RecoveryPhraseCase(SecretStoreCase):
@@ -806,7 +828,10 @@ class EnvStoreCase(SecretStoreCase):
         self.source.write_text(LIVE_RUNTIME_ENV, encoding="utf-8")
         os.chmod(self.source, 0o600)
         self.target = Path(self.tmpdir.name) / "materialized" / "runtime.env"
-        override = mock.patch.dict(os.environ, {"UMMANU_RUNTIME_ENV_FILE": str(self.target)})
+        override = mock.patch.dict(
+            os.environ,
+            {"UMMANU_INSTANCE": str(self.instance_dir), "UMMANU_RUNTIME_ENV_FILE": str(self.target)},
+        )
         override.start()
         self.addCleanup(override.stop)
 
@@ -1123,6 +1148,103 @@ class RemoveCase(EnvStoreCase):
         )
         self.assertNotIn("secrets/values/example_url.enc.json", self.exported())
 
+    def test_removing_the_last_secret_of_a_file_names_it_and_deletes_it_on_request(self) -> None:
+        secret_store.materialize_secrets(self.instance_dir)
+        self.assertIsNone(remove_secret(self.instance_dir, secret_id="example_url", actor="t").leftover)
+        with self.assertRaisesRegex(SecretStoreStateError, "still holds other secrets"):
+            remove_secret(self.instance_dir, secret_id="example_api_user", actor="t", delete_file=True)
+        self.assertEqual(len(list_secrets(self.instance_dir)), 2)
+        remove_secret(self.instance_dir, secret_id="example_api_user", actor="t")
+        last = remove_secret(self.instance_dir, secret_id="example_api_token", actor="t")
+        self.assertEqual((last.leftover, last.deleted), (self.target, None))
+        self.assertTrue(self.target.exists())
+
+        self.do_import()
+        for secret_id in ("example_url", "example_api_user"):
+            remove_secret(self.instance_dir, secret_id=secret_id, actor="t")
+        last = remove_secret(self.instance_dir, secret_id="example_api_token", actor="t", delete_file=True)
+        self.assertEqual((last.leftover, last.deleted), (None, self.target))
+        self.assertFalse(self.target.exists())
+
+    def test_a_path_or_override_that_cannot_be_used_hides_no_leftover_and_blocks_no_removal(self) -> None:
+        def store(secret_id: str, path: str) -> None:
+            set_secret(
+                self.instance_dir, secret_id=secret_id, value=b"v", scope="installation", purpose="p", actor="t",
+                environment=secret_id.upper(), materialize={"target": "file", "path": path},
+            )
+
+        store("only", "only.env")
+        secret_store.materialize_secrets(self.instance_dir, target="file")
+        store("lost", "~no-such-user-here/x.env")
+        own = self.instance_dir / "runtime.env"
+        own.write_text(LIVE_RUNTIME_ENV, encoding="utf-8")
+        with mock.patch.dict(os.environ, {"UMMANU_INSTANCE": str(self.instance_dir.parent)}):
+            only = remove_secret(self.instance_dir, secret_id="only", actor="t")
+            self.assertEqual(only.leftover, self.instance_dir / "only.env")
+            self.assertIsNone(remove_secret(self.instance_dir, secret_id="lost", actor="t").leftover)
+            for secret_id in ("example_url", "example_api_user"):
+                remove_secret(self.instance_dir, secret_id=secret_id, actor="t")
+            with self.assertRaisesRegex(SecretStoreStateError, "does not bind"):
+                remove_secret(self.instance_dir, secret_id="example_api_token", actor="t", delete_file=True)
+            last = remove_secret(self.instance_dir, secret_id="example_api_token", actor="t")
+            self.assertEqual(last.leftover, own)
+
+    def test_a_file_that_cannot_be_inspected_is_named_and_removal_goes_on(self) -> None:
+        for secret_id, path in (("far", "/far/x.env"), ("near", "near.env")):
+            set_secret(
+                self.instance_dir, secret_id=secret_id, value=b"v", scope="installation", purpose="p", actor="t",
+                environment=secret_id.upper(), materialize={"target": "file", "path": path},
+            )
+        (self.instance_dir / "near.env").write_text("NEAR=v\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"UMMANU_RUNTIME_ENV_FILE": "~no-such-user-here/r.env"}):
+            near = remove_secret(self.instance_dir, secret_id="near", actor="t")
+        self.assertEqual(near.leftover, self.instance_dir / "near.env")
+        is_file = Path.is_file
+
+        def closed_directory(path: Path) -> bool:
+            if path == Path("/far/x.env"):
+                raise PermissionError("denied")
+            return is_file(path)
+
+        with mock.patch.object(Path, "is_file", autospec=True, side_effect=closed_directory):
+            far = remove_secret(self.instance_dir, secret_id="far", actor="t")
+        self.assertEqual(far.leftover, Path("/far/x.env"))
+
+    def test_a_file_an_override_hides_is_not_deleted_under_another_secret(self) -> None:
+        own = self.instance_dir / "runtime.env"
+        own.write_text(LIVE_RUNTIME_ENV, encoding="utf-8")
+        set_secret(
+            self.instance_dir, secret_id="a", value=b"v", scope="installation", purpose="p", actor="t",
+            environment="A", materialize={"target": "file", "path": "runtime.env"},
+        )
+        with self.assertRaisesRegex(SecretStoreStateError, "still holds other secrets"):
+            remove_secret(self.instance_dir, secret_id="a", actor="t", delete_file=True)
+        self.assertTrue(own.exists())
+
+    def test_no_file_of_the_store_is_written_named_or_deleted_as_a_target(self) -> None:
+        set_secret(
+            self.instance_dir, secret_id="bad", value=b"v", scope="installation", purpose="p", actor="t",
+            environment="BAD", materialize={"target": "file", "path": f"secrets/{KEY_NAME}"},
+        )
+        before = self.store_state()
+        with self.assertRaisesRegex(SecretStoreStateError, "file of the secret store"):
+            secret_store.materialize_secrets(self.instance_dir, target="file")
+        with self.assertRaisesRegex(SecretStoreStateError, "file of the secret store"):
+            remove_secret(self.instance_dir, secret_id="bad", actor="t", delete_file=True)
+        self.assertEqual(self.store_state(), before)
+        self.assertIsNone(remove_secret(self.instance_dir, secret_id="bad", actor="t").leftover)
+        self.assertTrue((self.instance_dir / "secrets" / KEY_NAME).exists())
+
+    def test_two_spellings_of_one_file_count_as_one_target(self) -> None:
+        for secret_id, path in (("one", "out/x.env"), ("two", "out/../out/x.env")):
+            set_secret(
+                self.instance_dir, secret_id=secret_id, value=b"v", scope="installation", purpose="p", actor="t",
+                environment=secret_id.upper(), materialize={"target": "file", "path": path},
+            )
+        secret_store.materialize_secrets(self.instance_dir, target="file")
+        with self.assertRaisesRegex(SecretStoreStateError, "still holds other secrets"):
+            remove_secret(self.instance_dir, secret_id="one", actor="t", delete_file=True)
+
     def test_removing_a_secret_that_is_not_there_is_an_error(self) -> None:
         head = self.store_state()
         with self.assertRaises(SecretStoreStateError) as caught:
@@ -1154,13 +1276,45 @@ class MaterializeCase(EnvStoreCase):
         self.assertEqual(moved.read_text(encoding="utf-8"), LIVE_RUNTIME_ENV)
         self.assertFalse(self.target.exists())
 
+    def test_without_an_override_the_named_installation_gets_its_own_file(self) -> None:
+        with mock.patch.dict(os.environ, {"HOME": self.tmpdir.name}):
+            for name in ("UMMANU_INSTANCE", "UMMANU_RUNTIME_ENV_FILE"):
+                os.environ.pop(name)
+            results = materialize_secrets(self.instance_dir)
+
+        self.assertEqual([result.path for result in results], [self.instance_dir / "runtime.env"])
+        self.assertEqual(results[0].path.read_text(encoding="utf-8"), LIVE_RUNTIME_ENV)
+
+    def test_the_env_file_of_another_installation_is_refused_and_left_alone(self) -> None:
+        other = Path(self.tmpdir.name) / "other"
+        other.mkdir()
+        (other / "instance.yaml").write_text("version: 1\n", encoding="utf-8")
+        live = other / "runtime.env"
+        live.write_text("ONLY_HERE=value\n", encoding="utf-8")
+        for bound, refusal in (
+            (str(other), "does not bind this environment"),
+            ("", "does not bind this environment"),
+            (str(self.instance_dir), "the file of another installation"),
+        ):
+            with (
+                self.subTest(bound=bound),
+                mock.patch.dict(os.environ, {"UMMANU_INSTANCE": bound, "UMMANU_RUNTIME_ENV_FILE": str(live)}),
+                self.assertRaisesRegex(SecretStoreStateError, refusal),
+            ):
+                materialize_secrets(self.instance_dir)
+
+        self.assertEqual(live.read_text(encoding="utf-8"), "ONLY_HERE=value\n")
+        self.assertFalse((self.instance_dir / "runtime.env").exists())
+
     def test_ummanu_runtime_env_pin_beats_an_ambient_ta_override(self) -> None:
         pinned = Path(self.tmpdir.name) / "recovery" / "runtime.env"
         ambient = Path(self.tmpdir.name) / "live" / "runtime.env"
         entry = {"materialize": {"target": "runtime-env"}}
         with (
             mock.patch.dict(os.environ, {"UMMANU_RUNTIME_ENV_FILE": str(ambient)}, clear=True),
-            installation_credentials._runtime_environment({"UMMANU_RUNTIME_ENV_FILE": str(pinned)}),
+            installation_credentials._runtime_environment(
+                {"UMMANU_INSTANCE": str(self.instance_dir), "UMMANU_RUNTIME_ENV_FILE": str(pinned)}
+            ),
         ):
             self.assertEqual(secret_store.materialize_path(self.instance_dir, entry), pinned)
 
@@ -1487,6 +1641,54 @@ class ObservabilityCase(SecretStoreCase):
         findings = secret_store.store_findings(self.instance_dir)
         self.assertIn("secret store: service.api-token: catalogued with no value", findings)
 
+    def damage(self, secret_id: str) -> None:
+        """Change one byte of the sealed value, which the envelope's own fields do not show."""
+        path = secret_store.value_path(self.instance_dir, secret_id)
+        envelope = json.loads(path.read_text(encoding="utf-8"))
+        sealed = bytearray(base64.b64decode(envelope["ciphertext"]))
+        sealed[0] ^= 1
+        envelope["ciphertext"] = base64.b64encode(bytes(sealed)).decode("ascii")
+        path.write_text(json.dumps(envelope), encoding="utf-8")
+
+    def test_every_value_the_key_does_not_open_is_a_finding_by_id(self) -> None:
+        self.initialize()
+        for secret_id in ("service.api-token", "service.other", "service.whole", "service.nested"):
+            set_secret(
+                self.instance_dir,
+                secret_id=secret_id,
+                value=b"token-value",
+                scope="installation",
+                purpose="board api",
+                actor="tester",
+            )
+        self.damage("service.api-token")
+        secret_store.value_path(self.instance_dir, "service.other").write_text("{", encoding="utf-8")
+        secret_store.value_path(self.instance_dir, "service.nested").write_text("[" * 200_000, encoding="utf-8")
+
+        findings = secret_store.store_findings(self.instance_dir)
+
+        self.assertEqual(len(findings), 3, findings)
+        for finding, secret_id in zip(findings, ("service.api-token", "service.nested", "service.other")):
+            self.assertIn(secret_id, finding)
+            self.assertNotIn("token-value", finding)
+
+    def test_a_locked_store_says_its_values_were_not_checked(self) -> None:
+        self.initialize()
+        set_secret(
+            self.instance_dir,
+            secret_id="service.api-token",
+            value=b"token-value",
+            scope="installation",
+            purpose="board api",
+            actor="tester",
+        )
+        self.damage("service.api-token")
+        key_path = self.instance_dir / "secrets" / KEY_NAME
+        os.chmod(key_path, 0o644)
+        self.assertIn("values were not checked", " ".join(secret_store.store_findings(self.instance_dir)))
+        key_path.unlink()
+        self.assertIn("values were not checked", " ".join(secret_store.store_findings(self.instance_dir)))
+
     def test_missing_key_params_with_a_non_empty_catalog_is_a_finding(self) -> None:
         """Reproduces a store where `init` ran and a secret was set, then only
         installation-key.json was lost. Catalog and envelope survive, but the
@@ -1760,6 +1962,54 @@ class SecretCliCase(SecretStoreCase):
         self.assertEqual(code, 3)
         self.assertIn("already initialized", json.loads(out)["message"])
 
+    def test_a_half_lost_store_refuses_init_before_showing_a_phrase(self) -> None:
+        self.initialize()
+        for name in (CATALOG_NAME, KEY_PARAMS_NAME):
+            (self.instance_dir / "secrets" / name).unlink()
+        with mock.patch.object(secret_commands, "generate_recovery_phrase") as generate:
+            code, out, _ = self.run_cli(["secret", "init", "--instance", str(self.instance_dir)])
+        generate.assert_not_called()
+        self.assertEqual(code, 3)
+        self.assertIn("incomplete", json.loads(out)["message"])
+
+    def test_the_check_before_the_phrase_leaves_no_file_behind(self) -> None:
+        before = sorted(self.instance_dir.rglob("*"))
+        secret_store.check_no_store(self.instance_dir)
+        self.assertEqual(sorted(self.instance_dir.rglob("*")), before)
+
+    def test_init_goes_on_after_an_earlier_init_was_killed_half_way(self) -> None:
+        killed = Path(self.tmpdir.name) / "killed"
+        write = secret_store._write
+
+        def copy_before_the_catalog(transaction, path, text) -> None:
+            if path.name == CATALOG_NAME:
+                shutil.copytree(self.instance_dir / "secrets", killed)
+            write(transaction, path, text)
+
+        with mock.patch.object(secret_store, "_write", side_effect=copy_before_the_catalog):
+            self.initialize()
+        shutil.rmtree(self.instance_dir / "secrets")
+        shutil.copytree(killed, self.instance_dir / "secrets")
+        self.assertTrue((self.instance_dir / "secrets" / KEY_NAME).exists())
+        self.assertIn("ummanu secret init", " ".join(secret_store.store_findings(self.instance_dir)))
+        secret_store.check_no_store(self.instance_dir)
+        self.initialize()
+        self.assertTrue(secret_store.is_initialized(self.instance_dir))
+
+    def test_remove_answers_with_the_file_it_leaves_or_deletes(self) -> None:
+        self.initialize()
+        target = self.instance_dir / "only.env"
+        for flags, field, there in ([], "leftover_file", True), (["--delete-file"], "deleted_file", False):
+            set_secret(
+                self.instance_dir, secret_id="only", value=b"v", scope="installation", purpose="p", actor="t",
+                environment="ONLY", materialize={"target": "file", "path": "only.env"},
+            )
+            secret_store.materialize_secrets(self.instance_dir)
+            code, out, _ = self.run_cli(
+                ["secret", "remove", "--instance", str(self.instance_dir), "--id", "only", *flags]
+            )
+            self.assertEqual((code, json.loads(out)[field], target.exists()), (0, str(target), there))
+
     def test_init_refuses_when_not_interactive_before_generating_a_phrase(self) -> None:
         with mock.patch.object(secret_commands, "generate_recovery_phrase") as generate:
             code, out, err = self.run_cli(
@@ -1944,7 +2194,8 @@ class SecretCliCase(SecretStoreCase):
         self.assertNotIn("1f2e3d4c5b6a", out)
         self.assertNotIn("secretary-instance/secrets/values", out)
 
-        with mock.patch.dict(os.environ, {"UMMANU_RUNTIME_ENV_FILE": str(target)}):
+        bound = {"UMMANU_INSTANCE": str(self.instance_dir), "UMMANU_RUNTIME_ENV_FILE": str(target)}
+        with mock.patch.dict(os.environ, bound):
             code, out, _ = self.run_cli(["secret", "materialize", "--instance", str(self.instance_dir)])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["targets"][0]["path"], str(target))

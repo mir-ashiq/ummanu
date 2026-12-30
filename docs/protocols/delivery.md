@@ -20,10 +20,12 @@ Every real mechanical gate result produces a receipt bound to one checkout with 
 `command_or_check_set_digest` (local gate: the configured command's digest; GitHub: a stable
 required-check-set identity, not a workflow or run digest). Both object IDs are full 40-character
 SHA-1 or 64-character SHA-256; abbreviations are not evidence. A local gate captures HEAD before and
-after its command and fails closed if the command moves it. A green gate's evidence is exactly one
-of three classes (`dispatch/gate_receipt.py`): an AttestedReceipt, which only `local` and `github`
-carry; PolicyReceiptless, for `none` and noop without a receipt and only at the reviewed SHA; and
-InvalidAttestation for anything else, including an unknown mode. InvalidAttestation is never a pass.
+after its command and fails closed if the command moves it. The gate replaces undecodable bytes in
+the command's log so they cannot mask an exit code or a timeout. Unreadable Git data raises a host
+error. A green gate's evidence is exactly one of three classes (`dispatch/gate_receipt.py`):
+an AttestedReceipt, which only `local` and `github` carry; PolicyReceiptless, for `none` and noop without
+a receipt and only at the reviewed SHA; and InvalidAttestation for anything else, including an unknown
+mode. InvalidAttestation is never a pass.
 
 The dispatcher persists the receipt with the active card, renders it into the reviewer's task
 document, replaces it with the fresh post-review receipt in the Assessment delivery, and writes the
@@ -123,8 +125,12 @@ A card with no seed starts from its integration base; a card with neither starts
 the project's default branch.
 
 A worker brought up again in its retained checkout (rework, respawn, provider fallback, pause resume,
-or a claim that reuses the checkout) first fetches `origin/<integration base>` and counts the commits
-of it that HEAD lacks. At zero the checkout is not touched. Otherwise a clean worktree is rebased onto
+or a claim that reuses the checkout) requires a registered project worktree on `pipeline/<ref>`.
+A detached HEAD, a different branch or an unfinished rebase blocks launch with `workspace_contract`.
+The checkout is left intact for recovery.
+
+The dispatcher fetches `origin/<integration base>` and counts the commits of it that HEAD lacks.
+At zero the checkout is not touched. Otherwise a clean worktree is rebased onto
 `origin/<integration base>`, keeping every worker commit, before `TASK.md` is written. The relaunch's
 tick outcome carries `base_sync: {behind: N, action: unchanged|rebased}`. A rebase conflict, or a
 tracked change not committed, aborts the update with HEAD and branch as they were, and no head
@@ -189,7 +195,10 @@ On every tick an open PR is checked against the card's integration base and reta
 points elsewhere. The candidate, card state and worker are untouched. Because `pull_request`
 workflows subscribe to `opened`, `synchronize` and `reopened` and a base change is none of those, the
 PR is closed and reopened on the same head commit. A backend that refuses either half is a
-determinate gate failure naming that half. Retargeting is not bounded by the authorship record below;
+determinate gate failure naming that half. The repair is recorded on the card before it starts, so when it
+is cut off between the base change and the close, the next tick closes and reopens the PR. When GitHub
+refuses the close, the old base is put back, so the next attempt of the card repairs it again; if that is
+refused too, the Blocked reason says that CI has not run for the base. Retargeting is not bounded by the authorship record below;
 its scope is: only the base, only for a head in the dispatcher's `pipeline/<ref>` namespace, only
 when the base is not the card's integration base, and the PR is left open. Title and body are never
 rewritten by this path.
@@ -245,7 +254,8 @@ GitHub lists a fork's pull request under the same branch name; the gate passes o
 
 When the check rollup is empty, the gate reads the candidate's `.github/workflows` and asks whether
 any declares a pull-request trigger admitting this base, honouring `branches`, `branches-ignore` and
-GitHub's glob (`*` stops at `/`). Only a definite negative changes the verdict: workflow files exist,
+GitHub's glob: `*` (stops at `/`), `**`, `?` and `+` after a character or a `[...]` set, and `\` before a
+literal. A pattern the gate cannot read counts as admitting. Only a definite negative changes the verdict: workflow files exist,
 every one parses, and none admits the base. Then the verdict is red, class `topology`, reason
 `ci-trigger-impossible`, naming the base and the files read. A missing directory, an unparsable file,
 or any admitting workflow leaves the verdict ordinary pending.
@@ -301,8 +311,9 @@ failed-job log — goes through one helper, and only that helper raises the tran
 validation command that hangs past its ceiling is a determinate answer and blocks the card
 immediately. A probe never turns silence into a fact (an unanswered open-PR probe is not "no PR").
 Inside the helper, an answer is recognised positively: an HTTP status the tool quotes (except a 5xx
-or a rate limit), a GraphQL error or parsed response body, or git's push report from the remote. Anything
-else is silence and the card waits.
+or a rate limit), a GraphQL error or parsed response body, git's push report from the remote, or `gh pr`
+saying that the branch has no pull request or that the pull request is not mergeable. Anything else is
+silence and the card waits. The merge steps of a release use the same rule.
 
 ### Review infrastructure retries
 
@@ -384,7 +395,11 @@ with no batch; a standing automation at the start of its next tick.
    recorded while it ran. Until then a readiness check probes the resource again once the verdict is an hour
    old (`HELD_VERDICT_REPROBE_SECONDS`): a `ready` probe ends it early, any other answer keeps it. Past it,
    a fresh probe decides. The `openai-sub` and `claude-sub` probes read a spent quota as `status=exhausted`
-   with its reset, too. An `unauthenticated` record raises the owner's `provider_red` notice ([Owner
+   with its reset, too. A limit of one model family ("You've hit your Opus limit") is also kept under the
+   entry's `model_limits` until its reset, because the probe asks Haiku: a `ready` probe then frees the
+   account's other models, while heads and PO turns on that family, or on a profile that names no model,
+   stay held. `ummanu dispatcher resource-reprobe` ends such a limit early when its probe is `ready`.
+   An `unauthenticated` record raises the owner's `provider_red` notice ([Owner
    events](po.md#owner-events-and-the-bell)).
 2. The head is stopped (reviewer: initiator `provider-failure`; worker: the confirmed replacement stop).
 3. The same role is relaunched at once on the next launchable head of its chain: `resolve_head_chain`
@@ -395,9 +410,13 @@ with no batch; a standing automation at the start of its next tick.
    automation resumes from its watermark. A PO turn is given again, in a new conversation with the
    session's recent feed, on the next ready account of its own CLI when the refusal is the account's
    (auth, plan, quota) or its resource was already held red, else on the other CLI's first model in
-   `po.models` (same effort when offered). A PO turn launches on the first account of its CLI not held
-   red and keeps its conversation; the resource recorded red is the account the turn ran on.
+   `po.models` (same effort when offered). The new conversation receives the most recent 24 messages
+   in chronological order within 24,000 UTF-8 bytes, including labels and separators. If needed, the
+   runner shortens longer messages oldest first and marks each excerpt `[message truncated]`.
+   A PO turn launches on the first account of its CLI not held red and keeps its conversation.
+   The resource recorded red is the account the turn ran on.
    The summary is the CLI's final error, not a retry notice before it.
+   Stopping a PO turn leaves account readiness unchanged, even if the CLI reported a retry earlier.
 4. One card comment and the tick outcome (`worker-provider-fallback` / `review-provider-fallback`) name
    the head, the resource, the error summary (secrets and request identifiers removed), when the resource
    comes back and the head switched to (`switched_to`). A fallback that puts the reviewer in the worker's
@@ -417,7 +436,9 @@ its status and its reset time in the reason; the candidate, gate receipt and wor
 turn with no ready account left settles `failed`; when every account it could use is held red, the owner
 gets one `po_session_moved_account` naming each resource and its reset time, and again only when that set
 or a reset time changes. A turn that carried a card's result or a wait's outcome gets its own, naming the
-card, because the dispatcher does not send that input again.
+card, because the dispatcher does not send that input again. An observer's refused head stays up, and every
+tick reads its refusal again. The refusal is recorded once (`recorded_refusal` on the observer record), so
+`until` does not move, and the observer is relaunched on the first tick that finds a launchable head.
 
 **Configuration.** `ummanu config check` and `ummanu doctor` fail, naming the profile, when a `claude` or
 `codex` profile's chain reaches no profile of the other family on another resource at the same effort
@@ -486,8 +507,9 @@ refuses an undelivered launch: no claim, no routing event, no `review_starting`,
 `UMMANU_LAUNCH_DELIVERY_MAX_ATTEMPTS` (default 5). Inside it, a reviewer re-delivers the *same*
 immutable pointer at the same path over the exact recorded run (the document body never enters the
 terminal), so an interrupted tick resumes one delivery transaction. Past the ceiling the head is
-stopped through its own intent and the ordinary path launches again; a stop the host will not confirm
-keeps the intent.
+stopped through its own intent. Only confirmed stops count toward the
+[launch limit](../OPERATIONS.md#worker-and-reviewer-launch-intent),
+including a reviewer handoff that exhausted its progress checks. An unconfirmed stop keeps the intent.
 
 This covers delivery and adoption only; it does not change watchdog rungs or the `healthy_quiet`
 ceiling. Ordering with the headless recovery below: the delivery-evidence refusal runs first inside
@@ -556,7 +578,8 @@ resolved inside the candidate workspace; an import resolving to another checkout
 refused. One predicate answers
 this for every route, and a check is keyed by its structured check set (shape, module, exact argument
 vector). A truncated or edited artifact, a result no run could have written, a killed or timed-out
-run, or a checkout with no resolvable identity attests nothing.
+run, a run whose content at the end differs from its start, or a checkout with no resolvable identity
+attests nothing.
 
 Fresh code `report:done` for every registered project declaring `broad_check` requires an intact complete
 green receipt for the exact full declaration, interpreter, imports and committed HEAD tree. Admission
@@ -687,13 +710,24 @@ ran. A pull request is merged with `--match-head-commit`, so a commit pushed to 
 last gate read makes GitHub refuse the merge. A project without GitHub CI has that SHA itself pushed
 to the integration base, whatever branch the worker left checked out.
 
-A pull request merge survives a crash or a lost answer. The dispatcher records the SHA it is about to
-merge (`release_merge_intent`) before it asks GitHub. A merge command that failed, and every later
-release tick of that SHA, first asks whether a pull request of the card branch merged exactly that SHA
-into the integration base: if so the release goes on to its post-merge watch without a new gate run or
-a second merge. While GitHub does not say, the card stays in Assessment and the question is repeated;
-`UMMANU_GATE_TRANSPORT_MAX_ATTEMPTS` unanswered attempts move it to Blocked. A production runtime
-refused right after the merge keeps the watch, and the release goes on with the next tick.
+A merge survives a crash or a lost answer. The dispatcher records the SHA it is about to land
+(`release_merge_intent`) before it asks the remote. A merge command that failed, and every later release
+tick of that SHA, on either path, first asks whether it landed: on GitHub, whether a pull request of the
+card branch merged exactly that SHA into the integration base; for a push, whether `origin/<base>`
+contains it. If so the release goes on to its post-merge watch without a new gate run or a second merge.
+While the remote does not say, or a GitHub merge step fails without an answer (a network error, a rate
+limit, a 5xx), the card stays in Assessment and the release is repeated on the next tick;
+`UMMANU_GATE_TRANSPORT_MAX_ATTEMPTS` unanswered attempts move it to Blocked.
+
+A `gh pr merge` that succeeds is not a merge yet: with a merge queue it only queues the pull request.
+The watch opens once GitHub reports the pull request merged. Until then the card stays in Assessment,
+without a new gate run or merge command, for at most `UMMANU_POST_MERGE_CI_CEILING_SECONDS`; then it goes
+to Blocked with `merge not landed`, although a queue may still merge it.
+
+A production runtime refused once the merge has landed, or a failed refresh of the production checkout after
+a push, keeps the watch: that tick is degraded and names the failure, and the release goes on with the
+next tick. That release does not refresh the checkout again, nor at all when the runtime was refused
+before a landed merge was replayed; the next release or `ummanu upgrade` moves the checkout.
 
 A release the dispatcher cannot carry out (merge rejected, or pre-merge re-check red while parked)
 takes the card to Blocked with the failure; an infrastructure red of that re-check is
@@ -744,7 +778,9 @@ mode.
 history. PO-only, non-empty reason, append-only audit, idempotent through `--request-id`. Cards in
 In progress, CI, Review, Validate or Assessment, with an active claim, or with live dispatcher work are rejected
 (`live_work`), and the refusal names `task cancel`. A card archived from Done stays a satisfied
-dependency; from any other column it is not Done and unblocks nothing. It cannot close a Product or
+dependency; from any other column it is not Done and unblocks nothing. An archived card takes no
+`task complete`, `task handover` or `task move` (`transition_forbidden`) and no `task claim`
+(`claim_conflict`); a repeat of one committed before the archive still replays. `archive` cannot close a Product or
 Issue (use `ummanu issue close`).
 
 ```bash

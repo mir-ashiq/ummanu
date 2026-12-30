@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -193,24 +194,46 @@ def _heading(line: str) -> str:
     return line.strip().lstrip("#").strip().strip("*_").strip().rstrip(":").strip().casefold()
 
 
-def needs_human_section(text: str) -> str | None:
-    """The body of a "Needs a human" section (heading or own line) up to the next markdown heading, or None.
+#: A markdown heading needs a space after its `#` signs; an issue number has none.
+_MARKDOWN_HEADING = re.compile(r"\s*(#{1,6})(?:\s|$)")
 
-    The steward's report always carries the section, so an empty, "none" or "nothing" body counts as none.
+
+def _words(lines: list[str]) -> set[str]:
+    """The lines without their list marks, heading signs and punctuation; blank ones left out."""
+    return {line.strip(" .-*_()#\t").casefold() for line in lines} - {""}
+
+
+def needs_human_section(text: str) -> str | None:
+    """The body of a "Needs a human" section (heading or own line), or None.
+
+    The section ends at the next heading of its level or a higher one; a title on its own line counts as
+    level two, the level of the report's sections. The steward's report always carries the section, so one
+    that is empty or says only "none" or "nothing", or opens with that word, counts as none.
     """
     lines = str(text or "").splitlines()
     for index, line in enumerate(lines):
         if _heading(line) != NEEDS_HUMAN_HEADING:
             continue
+        title = _MARKDOWN_HEADING.match(line)
+        level = len(title.group(1)) if title else 2
         body: list[str] = []
+        # What each part says: the opening, then one part per sub-heading, by its text or its bare title.
+        parts: list[tuple[str, list[str]]] = [("", [])]
         for following in lines[index + 1 :]:
-            if following.lstrip().startswith("#"):
-                break
             body.append(following)
-        section = "\n".join(body).strip()
-        if section.strip(" .-*_()").casefold() in {"", "none", "nothing"}:
+            if heading := _MARKDOWN_HEADING.match(following):
+                if len(heading.group(1)) <= level:
+                    body.pop()
+                    break
+                parts.append((following, []))
+            else:
+                parts[-1][1].append(following)
+        said = _words(parts[0][1]) or {
+            word for title, part in parts for word in _words(part) or _words([title])
+        }
+        if said <= {"none", "nothing"}:
             return None
-        return section
+        return "\n".join(body).strip()
     return None
 
 

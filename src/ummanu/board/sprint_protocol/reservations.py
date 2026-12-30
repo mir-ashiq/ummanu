@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -72,18 +72,44 @@ def _replace_active_sprint_projects(data_dir: str | Path, sprints: list[dict[str
 def update_active_sprint_projects(data_dir: str | Path, sprint: SprintAdmission | dict[str, Any]) -> None:
     """Update one sprint's entries in the local reserved-project index."""
     with _sprint_guard_index_lock(data_dir):
-        path = Path(data_dir) / _GUARD_INDEX
-        index = _read_guard_index(path)
-        if index is None and path.exists():
-            # Rebuild stale index key spaces from the board.
-            with _refused_in_head_sandbox():
-                path.unlink()
-            return
-        admission = sprint if isinstance(sprint, SprintAdmission) else SprintAdmission.from_document(sprint)
-        index = (index or SprintReservationIndex()).without_sprint(admission.ref)
-        if admission.is_open:
-            index = index.with_sprint(admission)
-        _write_guard_index(data_dir, index)
+        _index_sprint(data_dir, sprint)
+
+
+def _index_sprint(data_dir: str | Path, sprint: SprintAdmission | dict[str, Any]) -> None:
+    path = Path(data_dir) / _GUARD_INDEX
+    index = _read_guard_index(path)
+    if index is None and path.exists():
+        # Rebuild stale index key spaces from the board.
+        with _refused_in_head_sandbox():
+            path.unlink()
+        return
+    admission = sprint if isinstance(sprint, SprintAdmission) else SprintAdmission.from_document(sprint)
+    index = (index or SprintReservationIndex()).without_sprint(admission.ref)
+    if admission.is_open:
+        index = index.with_sprint(admission)
+    _write_guard_index(data_dir, index)
+
+
+def publish_sprint_reservations(
+    client: Any, data_dir: str | Path, reader: Any, sprint: SprintAdmission
+) -> None:
+    """Index one sprint's reservations around the commit of the open transaction.
+
+    An open sprint is added before the commit, so a crash cannot leave it open and unreserved; a guard
+    checks the entry of a rolled-back reopen on the board. An entry is removed only after the commit.
+    """
+    if sprint.is_open:
+        update_active_sprint_projects(data_dir, sprint)
+
+    def settle() -> None:
+        # What stays behind on a failure is one entry too many.
+        with suppress(OSError, TaskError), _sprint_guard_index_lock(data_dir):
+            if not sprint_guard_index_initialized(data_dir):
+                return  # The next guard seeds it with every open sprint.
+            # Read under the lock, so the last of several writers records the final state.
+            _index_sprint(data_dir, reader.show(sprint.ref, include_cards=False))
+
+    client.after_commit(settle)
 
 
 @contextmanager

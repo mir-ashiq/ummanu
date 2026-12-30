@@ -349,8 +349,8 @@ class PostgresRecoveryIntegrationTests(unittest.TestCase):
         )
         client.connection.close()
 
-    def _exports(self, data_dir: Path, instance_dir: Path, **_kwargs) -> dict[str, DataExport]:
-        board = export_board(data_dir, instance_dir=instance_dir)
+    def _exports(self, data_dir: Path, instance_dir: Path, *, snapshot=None, **_kwargs) -> dict[str, DataExport]:
+        board = export_board(data_dir, instance_dir=instance_dir, snapshot=snapshot)
         (data_dir / "memory" / "export.ndjson").write_text("", encoding="utf-8")
         runs = data_dir / "runs"
         for name, body in (
@@ -668,7 +668,7 @@ class PostgresRecoveryIntegrationTests(unittest.TestCase):
 
         def exports(data_dir: Path, instance_dir: Path, **kwargs) -> dict[str, DataExport]:
             result = self._exports(data_dir, instance_dir, **kwargs)
-            board = data_dir / "board"
+            board = kwargs["snapshot"].board
             cards = json.loads((board / "cards.json").read_text(encoding="utf-8"))["cards"]
             exported.extend(json.loads(json.dumps(cards)))
             # The archive an older producer wrote: task cards carry no record type.
@@ -740,6 +740,70 @@ class PostgresRecoveryIntegrationTests(unittest.TestCase):
 
         # Counts, then normalized parity against the restored store; either refusal raises.
         restore_postgres_backup(result.archive, self.target_instance)
+        self.assertTrue((self.root / "target-data" / "postgres-restore.json").is_file())
+
+    def test_writes_and_a_checkpoint_during_a_backup_leave_a_restorable_archive(self) -> None:
+        self._seed()
+        from ummanu.po.queue import PoQueue
+        from ummanu.po.store import PoStore
+
+        po = PoStore(self.source_config.for_role("app"))
+        po.create_session(session_id="s1", cli="claude", model="opus", cwd="/tmp/s1", cli_session_id=None, effort="high")
+        queue = PoQueue(self.root / "source-data")
+        queued = queue.put(session_id="s1", text="queued before the export", request_id="queued", source="web")
+
+        def exports(data_dir: Path, instance_dir: Path, **kwargs) -> dict[str, DataExport]:
+            result = self._exports(data_dir, instance_dir, **kwargs)
+            client = SqlCardClient(self.source_config.for_role("app"), self.source_instance)
+            owner = TaskWriter(client, data_dir=data_dir)
+            owner.comment(
+                role="owner", actor="owner", reference="ummanu-2", body="late", request_id="late-comment"
+            )
+            client.connection.close()
+            # The PO service takes the input, then the checkpoint timer replaces the live export.
+            po.claim_turn("s1", queued.text, lambda seq: self.root / f"turn-{seq}", request_id=queued.request_id)
+            queue.remove(queued)
+            export_board(data_dir, instance_dir=instance_dir)
+            return result
+
+        with (
+            mock.patch("ummanu.backup._claimed_workspace_from_cwd", return_value=None),
+            mock.patch("ummanu.backup._pipeline_status", return_value={"paused": False}),
+            mock.patch("ummanu.backup._pipeline_action", return_value=None),
+            mock.patch("ummanu.backup.export_all", side_effect=exports),
+        ):
+            results = create_backups(self.source_instance, backup_kinds=("full", "core"))
+        for result in results:
+            self.assertEqual(verify_backup(result.archive).warnings, [])
+            with tarfile.open(result.archive) as archive:
+                member = archive.extractfile(f"ummanu-backup/ummanu-data/po-queue/{queued.name}")
+                self.assertEqual(json.loads(member.read()), queued.document())
+        result = results[0]
+        self.assertEqual(result.manifest["components"]["postgres_dump"]["table_counts"]["po_turns"], 0)
+
+        restore_postgres_backup(result.archive, self.target_instance)
+        restored = SqlCardClient(self.target_config.for_role("read"), self.target_instance)
+        self.addCleanup(restored.close)
+        self.assertEqual(
+            restored._query("SELECT count(*) FROM requests WHERE request_id = %s", ("late-comment",)), [(0,)]
+        )
+
+    def test_an_archive_restores_where_the_default_heads_differ(self) -> None:
+        self._seed()
+        with (
+            mock.patch("ummanu.backup._claimed_workspace_from_cwd", return_value=None),
+            mock.patch("ummanu.backup._pipeline_status", return_value={"paused": False}),
+            mock.patch("ummanu.backup._pipeline_action", return_value=None),
+            mock.patch("ummanu.backup.export_all", side_effect=self._exports),
+        ):
+            (result,) = create_backups(self.source_instance)
+
+        with (
+            mock.patch("ummanu.runtime.heads.default_head", return_value="another-worker"),
+            mock.patch("ummanu.runtime.heads.reviewer_head", return_value="another-reviewer"),
+        ):
+            restore_postgres_backup(result.archive, self.target_instance)
+
         self.assertTrue((self.root / "target-data" / "postgres-restore.json").is_file())
 
     @staticmethod

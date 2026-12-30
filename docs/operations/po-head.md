@@ -33,6 +33,13 @@ marker it writes into every copy, or, for copies delivered before the marker exi
 `SKILL.md` is byte for byte a version the manifest's repository shipped under that name. Other
 directories in a shell root are never touched. `audit` lists pending removals under `retired`.
 
+A delivered copy is the whole tree of its source. The marker lists the files `sync` wrote. `audit`
+compares their bytes with the source and lists the differences under `drift`: `changed`, and
+`dropped` for a delivered file the source no longer has. `sync` copies the first and deletes the
+second. A file the marker does not list is not reported, and is deleted only with the whole copy when
+the skill is retired. `__pycache__` is ignored. A copy whose marker has no list yet is `drift` until
+the next `sync`. A skill directory that is a link to its own source is always in sync.
+
 Check:
 
 ```bash
@@ -55,7 +62,8 @@ Without `--workspace` the head's cwd and its Codex trust directory are `DATA_DIR
 data dir of the selected installation (`UMMANU_DATA_DIR`, `UMMANU_INSTANCE`, the `--env-file`'s
 instance, else the default instance). An explicit `--workspace` wins. The shell never materializes
 the workspace: a missing one is refused, exit 2, with a message that names the path and
-`ummanu upgrade`.
+`ummanu upgrade`. The head registry comes from the same data dir (`DATA_DIR/heads/heads.yaml`); the product's
+own registry is read only when `--workspace` is given and no installation resolves.
 
 Install, upgrade and recover materialize it in the `interactive-workspace` step and hand it to the
 runtime user on a root-invoked run ([The persona boundary](../ARCHITECTURE.md#the-persona-boundary)):
@@ -162,6 +170,13 @@ have a saved conversation: the next turn uses `--session-id`, and if Claude answ
 `Session ID UUID is already in use` the same turn is relaunched with `--resume`. Both attempts' output
 is appended to the turn's files.
 
+**Missing Claude conversation.** Claude can lack a session's conversation: its own cleanup removed the
+file, or the session moved to a new conversation and its first turn there was stopped before Claude saved
+it. Claude then answers `--resume` with `No conversation found with session ID: UUID`, and the same turn is
+relaunched in a new conversation with a new id. Its prompt begins with the session's recent feed, bounded
+as after a provider refusal; the rest of the old conversation is not carried over. The journal of the PO
+service names both ids. A session restored from a checkpoint is not relaunched this way.
+
 If the process of a turn starts but cannot be recorded in the store, its scope is stopped and the turn
 is `failed`. If the store does not answer at all, the row stays `running` with no pid until the PO
 service's recovery pass re-runs it, in the same service run or at its next start.
@@ -178,7 +193,9 @@ doctor lists it, and `host.components.po.enabled: false` opts out (then no PO tu
 service takes an exclusive lock, `DATA_DIR/po-service/service.lock`; a second `po-serve` on the same data
 dir refuses to start.
 
-**Queue.** A message is one file in `DATA_DIR/po-queue/` (`<time_ns>-<pid>-<n>.json`: `session_id`,
+**Queue.** The service rejects blank messages and messages containing a NUL character before
+it reserves the request id or writes a queue file. A corrected message can use the same request id.
+A message is one file in `DATA_DIR/po-queue/` (`<time_ns>-<pid>-<n>.json`: `session_id`,
 `text`, `request_id`, `source` — `web`, `dispatcher` or `po-service` — and `queued_at`, plus the
 `card` facts of a dispatcher input and, for an operation card, the service's production rights `note`
 that the turn's prompt ends with), written to a temporary name, fsynced and
@@ -228,6 +245,9 @@ Everything else keeps the id: a lost or late answer (`the PO service may have ac
 sending again with the same form is safe`, `data.reason = outcome_unknown`), a store that failed, any
 unexpected error. A lost answer to a stop or a close says repeating it is safe (both are idempotent).
 The web never starts a turn itself.
+
+When the store cannot read the form's own page either, the answer is a page with the refusal and the
+same form alone: its request id, text, images or title.
 
 **Turn environment.** Every turn process gets `UMMANU_PO_SESSION=<session_id>` beside the product
 runtime's `PATH`/`PYTHONPATH`, on its first launch, a re-run and a relaunch alike. `sprint create` inside
@@ -350,7 +370,8 @@ Like the web and memory services, the service is bound to what it was started on
 writes `DATA_DIR/po-service/process-receipt.json` at start, before it removes the
 restart marker and takes the queue: its pid, kernel start ticks and systemd `INVOCATION_ID`, and the
 checkout it runs from — product revision and the sha256 of the tracked product source, dependencies and
-bundled schemas, computed as for the web and memory receipts. It is one private (0600) atomic
+bundled schemas, computed as for the web and memory receipts — and the sha256 of its installed unit file,
+left out when the process cannot read it. It is one private (0600) atomic
 replacement, so a new process generation replaces the previous one's; no backup carries it. The `po`
 step asks for a restart when the receipt is missing (`the PO process receipt is missing`), belongs to
 another generation (`... belongs to a different process generation`), or names another revision or
@@ -391,7 +412,8 @@ the same way with their `closed_at` instead of state and turn, and links back to
 page names its model and effort beside its title and shows the owner's messages, the PO head's final answers
 and each turn's state (`running`, `completed`, `failed` or `interrupted` with its reason), newest first,
 under a message box (Enter sends, Shift+Enter inserts a newline; the form goes out once until its turn
-updates the page). **Every control is one row under that box, never at the end of the feed**, which the
+updates the page; a send during an image upload waits for it, and is taken back when the message is
+changed meanwhile or an image is lost). **Every control is one row under that box, never at the end of the feed**, which the
 newest-first order puts behind the whole scroll: `send` opens the row, and at its far end, set apart from
 `send`, come `stop turn` while a turn runs, `close` while none does, and `new session` always. `close` and
 `new session` are forms of their own and HTML has no nested form, so they stand beside the message form and
@@ -426,7 +448,7 @@ does not answer hides the number.
 ```yaml
 po:
   models:
-    claude: [claude-opus-5-5]
+    claude: [claude-opus-5-6]
     codex: [gpt-6-astra, gpt-6-sol, gpt-5.6-terra]
   efforts:
     claude: [high, low, medium, xhigh, max]
@@ -434,8 +456,8 @@ po:
 ```
 
 Without `po.models` or `po.efforts` the product default is exactly that list. The first entry per CLI is
-preselected in the new-session form: `claude-opus-5-5` and `high` when Claude is chosen, `gpt-6-astra` and
-`high` when Codex is; a model id is shown as people say it (`claude-opus-5-5` is `Opus 5.5`), the id stays
+preselected in the new-session form: `claude-opus-5-6` and `high` when Claude is chosen, `gpt-6-astra` and
+`high` when Codex is; a model id is shown as people say it (`claude-opus-5-6` is `Opus 5.6`), the id stays
 the posted value. A CLI left out keeps its default; an empty list offers that CLI nothing. Creating a
 session with a CLI, model or effort outside the list is refused (400), and so is a create with no effort or
 `default`: a listed `default` is dropped from the offered efforts. A sprint's session opened by the PO

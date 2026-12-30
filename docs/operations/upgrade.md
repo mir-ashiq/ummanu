@@ -16,11 +16,11 @@ Each step prints `changed`, `unchanged`, `skipped` or `failed`; the first failur
 
 | step | what it does |
 | --- | --- |
-| `pull` | `git fetch` plus `merge --ff-only`; a dirty checkout is refused |
+| `pull` | `git fetch` plus `merge --ff-only`; a dirty checkout or a detached HEAD is refused |
 | `registries` | read the skill manifest, instance overlay, head canon and memory pack; an unreadable or undeliverable registry stops the run before any write |
 | `memory-pack` | materialize the shipped memory pack into the memory canon |
 | `runtime-owner` | after a root-run upgrade, give `runtime.env`, `.gitignore` and `.git` back to the runtime user; a malformed `runtime.env` fails here |
-| `dependencies` | compare the venv with the checkout through the dependency receipt (tracked-manifest digest, extras, venv path); on a mismatch, a snapshot install or a wrong Ruff pin, `pip install -e <root>[dev,…]` with every extra this installation uses, then write the receipt |
+| `dependencies` | compare the venv with the checkout through the dependency receipt (tracked-manifest digest, extras, venv path); on a mismatch, a snapshot install or a wrong Ruff pin, `pip install -e <root>[dev,…]` with every extra this installation uses, then write the receipt. The old receipt is removed before pip starts, so a failed install is repeated |
 | `dependency-provenance` | import `ummanu`, psycopg, SQLAlchemy and Alembic with `-P` from the selected root and venv |
 | `board-store-provision` | no-op before provisioning; otherwise verify/start the pinned `postgres:16` service and volume without rotating credentials; a missing volume is refused |
 | `board-store` | connect as owner and apply Alembic to the shipped head |
@@ -37,9 +37,9 @@ Each step prints `changed`, `unchanged`, `skipped` or `failed`; the first failur
 | `role-skills` | `role_skills sync` into shell skill directories |
 | `po-workspace-owner` | hand the whole PO workspace, delivered skills included, to the runtime user |
 | `web-front-config` | render `DATA_DIR/webfront/Caddyfile` from `host.web_front.sites` before `host` starts the front; with no sites in instance config the existing file is kept byte for byte |
-| `host` | `reconcile apply`: units from `packaging/systemd` |
-| `memory` | start a stopped memory service; restart an active one whose process receipt is missing, belongs to another process or binds another revision, source, dependency digest, `MEMORY_MODEL` or pack digest (or whose code, unit or pack this run changed); then a bounded `memory_list` read and a new receipt |
-| `po` | start a stopped `ummanu-po.service`; restart an active one whose process receipt is missing, of another process or bound to another revision or digest, without killing a running PO turn (idle, it restarts now; busy, the restart is reported deferred); skipped when the component is opted out |
+| `host` | `reconcile apply`: units from `packaging/systemd`; `daemon-reload` after a change, and also when systemd reports `NeedDaemonReload` for an unchanged unit |
+| `memory` | start a stopped memory service; restart an active one whose process receipt is missing, belongs to another process or binds another revision, source, dependency digest, `MEMORY_MODEL`, pack digest or unit file (or whose code, unit or pack this run changed); then a bounded `memory_list` read and a new receipt |
+| `po` | start a stopped `ummanu-po.service`; restart an active one whose process receipt is missing, of another process or bound to another revision, digest or unit file, without killing a running PO turn (idle, it restarts now; busy, the restart is reported deferred); skipped when the component is opted out |
 | `web` | for an active transport, verify its process receipt or restart, probe loopback, write the receipt after 200 |
 | `verify` | repeat dry run; the second rollout must be a no-op |
 
@@ -57,8 +57,13 @@ excluded from backups). A missing, unreadable or malformed receipt means the wor
 
 Process receipts for memory, web (`DATA_DIR/web/process-receipt.json`) and PO
 (`DATA_DIR/po-service/process-receipt.json`) share the bounded reader and private atomic publisher in
-`ummanu.infra.process_receipts`. Their released version-1 paths and JSON bytes are unchanged: memory
-and web bind a unit; PO publishes its own process identity without a unit field. Reads reject
+`ummanu.infra.process_receipts`. Memory and web bind a unit; PO publishes its own process identity
+without a unit field. The inputs also cover the files an upgrade writes and a service reads only at start,
+so a restart that an interrupted upgrade still owes is made by the next one: the installed unit file
+(`unit_sha256` for memory and PO, `web_units_sha256` for web) and, when the front is enabled and
+`host.web_front.sites` is set, the rendered Caddyfile (also in `web_units_sha256`). After a render by hand
+the next upgrade therefore restarts the web pair once. A receipt without `unit_sha256`, from an earlier release or from a PO service that
+could not read its unit file, stays valid and is not compared on it. Reads reject
 nonregular files, final symlinks, files over 64 KiB and malformed envelopes, including boolean versions.
 Existing valid receipts need no migration or deletion. Missing or stale receipts are repaired by the
 normal producer: upgrade after a successful memory/web probe, or the PO service when it starts.
@@ -66,6 +71,12 @@ normal producer: upgrade after a successful memory/web probe, or the PO service 
 The packaged systemd timers are the only schedule owner of the background roles (curator, retro,
 steward). Before sprint:1459 they ran as Orca automations; upgrade no longer creates, repoints or
 deletes any, and `doctor` does not report them.
+
+A root run changes the product checkout as the checkout's owner: Git and `pip install` cross through
+`runuser` with that account's home and Git credentials, so the owner can run the next upgrade. `pull`
+first gives that owner every file under the checkout that root owns (only those in `.git` under
+`--dry-run`); files with a second hard link are left alone. Git on a role worktree crosses only when one
+account owns the worktree and the product's repository; otherwise it runs as root.
 
 When `pull` advances the checkout, the process re-executes `python -P -m ummanu` from the pulled checkout
 with the same arguments and changed paths, so steps new in that revision run in the same upgrade.
@@ -219,6 +230,12 @@ three-hourly sweep; the first skip for retro and the steward's deep sweep) with 
 inspect and stop it rather than wait. `ummanu automations health` is red for an agent whose last three head
 dispatches were busy skips. A steward tick refused over a head launched more than `STALE_BUSY_HEAD_SECONDS` (6 h)
 ago closes its report card Blocked with the run id, launch time and refusal; a shorter skip closes it Done.
+Both commands are also red for a role whose ticks answer while it does no work:
+- `automation_pending_refused`: its last precheck refused the pending record, which stays for the operator;
+- `automation_start_failed`: the last dispatch of a stream raised no head (`supervised-start-failed`,
+  `no-supervised-head`, `supervised-owner-conflict`);
+- `automation_starts_without_advance`: three or more heads started in a row and none advanced.
+An advance or a later successful tick clears them.
 Doctor reports `automation_lock_refused` (red) when an agent's latest three or more `runs.jsonl` records are all
 `lock-refused`, naming the holder pid and the first refusal; any later record from a tick clears it. Every
 `runs.jsonl` record carries `source`: `unit:<service>`, `automation:<head scope>` or `manual`.
@@ -247,7 +264,8 @@ selected. The dispatcher answers `invalid_heads`; the fix is `ummanu upgrade`.
 
 `reconcile apply` writes only what the managed manifest confirms. A name under the unit prefix that is in
 neither the plan nor the manifest is a conflict, and any conflict aborts the run before the first write.
-Resolve it:
+A stopped or failed unit whose file is gone (`not-found` in `systemctl list-units`) is not on the host and
+is no conflict. Resolve one:
 
 - the unit is ours and matches the packaged file byte for byte:
   `ummanu reconcile adopt --instance <dir> --logical-id systemd:unit:<name> --yes`;
@@ -286,8 +304,10 @@ that is the dispatcher-owned exact-SHA CI run ([Testing](../TESTING.md)). When a
 recovery, memory, the local-PTY runtime or the board seam, run that suite directly, for example `python3
 scripts/ci_test_shards.py packaging`.
 
-`--probe` is a real dry tick: same lock, guards, card scan and decisions, but the first write aborts and is
-reported as what the next tick would do.
+`--probe` is a real dry tick: same lock, guards, observer fence, card scan and decisions, but the first write
+of a card, or the first host action that is not a read, aborts and is reported as what the next tick would do.
+A card the fence holds is reported as skipped. A resource probed for a claim keeps its verdict in the head
+health cache, as in the tick.
 
 ### Worker-local broad receipt
 
@@ -318,7 +338,8 @@ receipt under `state/checks/` in the workspace (ignored, never committed): check
 directory, import provenance, timing, exit code, parsed verdict and counts, bounded output tail. In a workspace
 whose `.ummanu-task-env/` the dispatcher owns, writer, `check show` and `--reuse` all use
 `.ummanu-task-env/checks/` instead, so owned cleanup removes the receipt with the namespace. A raw exit
-code that disagrees with the runner's result is refused as `receipt_status_mismatch`.
+code that disagrees with the runner's result is refused as `receipt_status_mismatch`. The check runs in its own
+session. `--timeout-seconds`, an interrupt, `SIGTERM` or `SIGHUP` ends its whole process group.
 
 Two shapes:
 
@@ -348,7 +369,7 @@ A check is identified by its structured check set, not its rendering: `--module-
 
 `check show` runs nothing. It compares the recorded git tree id (tracked edits and untracked files included)
 with the current one and exits non-zero when they differ. A truncated or edited receipt, a killed or
-timed-out run, an unresolvable checkout, an import from outside the candidate, or a shape that attests no
+timed-out run, a run that ended on other content than it started on, an unresolvable checkout, an import from outside the candidate, or a shape that attests no
 import is "not usable". `load_receipt` also refuses result combinations no run could produce. `check broad
 --reuse` skips the run exactly when `check show` would call the receipt usable.
 
@@ -375,14 +396,17 @@ dispatcher verdict; `--offline` reports only what is recorded.
 For a card in Ready, a forbidden verdict walks the registry's fallback chain to the first head whose resource
 allows a launch; the tick, a card comment and the reviewer's document name the substitution. No launchable
 head, or a fallback that would make worker and reviewer the same head, leaves the card in Ready with the
-reason under `skipped_ready`, and the scan continues with the next card.
+reason under `skipped_ready`, and the scan continues with the next card. If the registry cannot resolve
+the worker or reviewer profile, the same scan skips that card and reports the lookup error under
+`skipped_ready`. Correct the override or restore the missing profile to let a later tick claim it.
 
 - `unauthenticated`: re-authenticate that runtime's CLI in the profile's runtime home, then wait for the TTL.
 - `unavailable`: do not restart cards; check provider status and re-read after the TTL.
 - `exhausted`: wait for the quota; cards with a fallback already moved.
 - A red verdict with an expiry is probed again every hour and a ready probe ends it early.
+  A limit of one model family (`model_limits` in the entry) lasts until its reset for heads on that family.
   `ummanu dispatcher resource-reprobe --instance <dir> --resource <id>` probes now and records the
-  answer, replacing a held verdict.
+  answer, replacing a held verdict; a ready answer also ends the limits of single models.
 - `probe_broken`: run the registry's probe string by hand under the dispatcher's environment and repair
   what it names; `doctor` prints the failing line.
 

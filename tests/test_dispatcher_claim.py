@@ -24,6 +24,7 @@ from ummanu.dispatch.state import DispatcherRecord, attempt_request_id, is_claim
 from ummanu.dispatch.watchdog import wait_cycle_token
 from ummanu.infra.host_space_policy import ROOT_FREE_MIN_BYTES
 from ummanu.projects.contract import ContractVerdict, ModuleContract
+from ummanu.routing_journal import ROUTING_KIND
 from ummanu.tasks import TaskError
 
 
@@ -345,7 +346,7 @@ class ClaimBoundaryTests(unittest.TestCase):
         cases = [
             *[(action, suffix, "in_progress", claim.STAGE_WORKER)
               for action in _blocked_actions_and_their_infrastructure_twins(
-                  "worker-wait-stall", "worker-respawn-blocked", "bringup-blocked", "worker-blocked")
+                  "worker-wait-stall", "worker-respawn-blocked", "worker-blocked")
               for suffix in ("", cycle)],
             ("stale-done-blocked", "2", "in_progress", claim.STAGE_WORKER),
             ("stale-done-infrastructure-blocked", "2", "in_progress", claim.STAGE_WORKER),
@@ -363,6 +364,27 @@ class ClaimBoundaryTests(unittest.TestCase):
                 self.assertNotEqual(prepared.record.attempt_id, "old-attempt")
                 self.assertEqual(self.payload["attempts"][0]["attempt_id"], prepared.record.attempt_id)
         self.runtime.audit.committed_event.assert_not_called()
+
+    def test_a_block_that_can_come_before_the_checkout_requires_it_only_after_a_launch(self):
+        launched = {"request_id": "routing-1", "kind": ROUTING_KIND, "ref": "sample-1", "payload": {"phase": "worker"}}
+        bringup = self.block("bringup-blocked")
+        reclaimed = self.claimed("next-attempt")
+        cases = [
+            ("first bring-up", [bringup], False),
+            ("infrastructure", [self.block("bringup-infrastructure-blocked")], False),
+            ("no record", [self.block("headless-recovery-workspace_missing", "episode-1")], False),
+            ("lost head", [self.block("adopt-head-blocked")], False),
+            ("launched", [launched, bringup], True),
+            ("reported", [self.report("blocked-external_fact", 1), bringup], True),
+            ("lost later", [self.block("worker-wait-stall"), reclaimed, bringup], True),
+            ("failed twice", [bringup, reclaimed, self.block("bringup-blocked", attempt="next-attempt")], False),
+        ]
+        for name, events, required in cases:
+            with self.subTest(name):
+                self.runtime.audit.events.return_value = [self.claimed(), *events]
+                point = claim.resume_point(self.runtime, self.task)
+                self.assertEqual(point.stage, claim.STAGE_WORKER)
+                self.assertEqual(point.require_existing_workspace, required)
 
     def test_a_dispatcher_block_out_of_validate_or_assessment_resumes_at_the_stage_its_action_names(self):
         cycle = wait_cycle_token(DispatcherRecord.from_json({"comment_baseline": 7, "review_respawns": 2}))

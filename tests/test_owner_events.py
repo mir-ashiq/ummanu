@@ -212,6 +212,24 @@ class EntityTests(unittest.TestCase):
             with self.subTest(empty=empty):
                 self.assertIsNone(needs_human_section(empty))
 
+    def test_the_needs_a_human_section_keeps_its_sub_headings_and_issue_numbers(self) -> None:
+        for body, expected in (
+            ("### Rotate the key\nthe relay key\n### Pay\nthe host\n# Next\nx", "### Rotate the key\nthe relay key\n### Pay\nthe host"),
+            ("#123 needs a decision\n## Next\nx", "#123 needs a decision"),
+            ("---\n### Rotate the key", "---\n### Rotate the key"),
+            ("none\n### Why\nall green", None),
+            ("### Decisions\nnone\n### Rotate the key", "### Decisions\nnone\n### Rotate the key"),
+            ("### None", None),
+            ("### Decisions\nnone", None),
+            ("-", None),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(needs_human_section("## Needs a human\n" + body), expected)
+        self.assertEqual(
+            needs_human_section("**Needs a human**\n### Rotate the key\n#7 waits\n## Next\nx"),
+            "### Rotate the key\n#7 waits",
+        )
+
 
 # --- the stay-unread rule and mark-read -----------------------------------------------------------
 
@@ -493,9 +511,7 @@ class DispatcherProducerTests(unittest.TestCase):
             cli, "dispatcher_findings", return_value=[]
         ), mock.patch.object(cli, "checkpoint_rpo_findings", return_value=[]), mock.patch.object(
             cli, "checkpoint_findings", return_value=[]
-        ), mock.patch.object(cli, "secret_store_findings", return_value=[]), mock.patch.object(
-            cli, "_load_dispatcher_state", return_value={}
-        ), mock.patch("ummanu.checkpoint.checkpoint_snapshot", return_value={}), mock.patch("ummanu.infra.recovery_inventory.collect_recovery_inventory", return_value={"resources": []}
+        ), mock.patch.object(cli, "secret_store_findings", return_value=[]), mock.patch("ummanu.checkpoint.checkpoint_snapshot", return_value={}), mock.patch("ummanu.infra.recovery_inventory.collect_recovery_inventory", return_value={"resources": []}
         ), mock.patch.object(cli, "_restore_findings", return_value=[]), mock.patch.object(
             cli, "_codex_home_status", return_value={"login_missing": "", "codex_required": False}
         ), mock.patch.object(cli, "_recovery_findings", return_value=[]):
@@ -673,6 +689,17 @@ class WebTests(unittest.TestCase):
         steward = self.store.of_kind("steward_needs_human")[0]
         self.assertEqual(self.post(f"/owner-events/{held.id}/read").status, 409)
         self.assertEqual(self.post(f"/owner-events/{steward.id}/read").status, 303)
+
+    def test_marking_is_reported_when_the_store_fails_before_the_rest_is_counted(self) -> None:
+        with mock.patch.object(self.store, "snapshot", side_effect=OwnerEventsUnavailable("the store went away")):
+            result = self.layer.mark_all_read()
+            response = self.post("/owner-events/read-all")
+            page = self.get("/owner-events", "marked=3")
+        self.assertEqual((result["marked"], result["remaining"], result["held_count"]), (3, None, None))
+        self.assertEqual((response.status, response.headers["Location"]), (303, "/owner-events?marked=0"))
+        self.assertIn("Marked 3 notices read", page)
+        self.assertIn("could not be counted: the store went away", page)
+        self.assertEqual(self.layer.owner_event_list()["notice_count"], 0)
 
     def test_the_bell_leads_to_the_unread_view_in_every_state(self) -> None:
         def bell_href() -> str:

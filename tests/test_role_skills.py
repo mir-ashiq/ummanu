@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
+import shutil
 import stat
 import tempfile
 import unittest
@@ -18,6 +20,7 @@ from ummanu.role_skills import (
     MANIFEST,
     MANIFEST_ENV,
     OWNERSHIP_MARKER,
+    OWNERSHIP_MARKER_TEXT,
     PRODUCT_ORIGIN,
     RegistryError,
     audit,
@@ -30,6 +33,7 @@ from ummanu.role_skills import (
     main,
     manifest_sources,
     product_manifest_path,
+    render_markdown,
     skill_delivery,
     sync,
 )
@@ -400,6 +404,149 @@ class LayeredRegistryTests(OverlayFixture):
 
         self.assertEqual(code, 0)
         self.assertTrue((self.shell_root / "personal" / "SKILL.md").is_file())
+
+
+class DeliveredTreeTests(OverlayFixture):
+    """A delivered copy is the whole tree of its source, not only its SKILL.md."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.source = self.product.parent / "roles" / "ummanu" / "shipped"
+        self.delivered = self.shell_root / "shipped"
+        for name in ("kept.md", "dropped/old.md"):
+            path = self.source / "references" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("first\n", encoding="utf-8")
+        sync(instance_path=self.instance)
+
+    def test_a_changed_and_a_dropped_reference_are_reported_and_repaired(self) -> None:
+        (self.source / "references" / "kept.md").write_text("second\n", encoding="utf-8")
+        shutil.rmtree(self.source / "references" / "dropped")
+
+        before = audit(instance_path=self.instance)
+        text = render_markdown(before)
+        after = sync(instance_path=self.instance)["after"]
+
+        self.assertFalse(before["ok"])
+        self.assertEqual(
+            [(item["changed"], item["dropped"]) for item in before["drift"]],
+            [([OWNERSHIP_MARKER, "references/kept.md"], ["references/dropped/old.md"])],
+        )
+        self.assertIn("references/kept.md", text)
+        self.assertIn("references/dropped/old.md", text)
+        self.assertTrue(after["ok"], after)
+        self.assertEqual((self.delivered / "references" / "kept.md").read_text(encoding="utf-8"), "second\n")
+        self.assertFalse((self.delivered / "references" / "dropped").exists())
+
+    def test_a_directory_the_source_replaced_with_a_file_is_repaired(self) -> None:
+        shutil.rmtree(self.source / "references")
+        (self.source / "references").write_text("one file now\n", encoding="utf-8")
+
+        after = sync(instance_path=self.instance)["after"]
+
+        self.assertTrue(after["ok"], after)
+        self.assertEqual((self.delivered / "references").read_text(encoding="utf-8"), "one file now\n")
+
+    def test_a_bytecode_cache_beside_a_delivered_script_is_not_drift(self) -> None:
+        cache = self.delivered / "references" / "__pycache__"
+        cache.mkdir()
+        (cache / "tool.cpython-312.pyc").write_bytes(b"cache")
+
+        self.assertTrue(audit(instance_path=self.instance)["ok"])
+
+    def test_a_file_sync_did_not_deliver_survives_every_sync(self) -> None:
+        shutil.rmtree(self.delivered)
+        (self.delivered / "references").mkdir(parents=True)
+        for name in ("SKILL.md", "notes.md", "references/mine.md"):
+            (self.delivered / name).write_text("mine\n", encoding="utf-8")
+
+        first = sync(instance_path=self.instance)["after"]
+        shutil.rmtree(self.source / "references")
+        second = sync(instance_path=self.instance)["after"]
+
+        self.assertTrue(first["ok"], first)
+        self.assertTrue(second["ok"], second)
+        left = {str(path.relative_to(self.delivered)) for path in self.delivered.rglob("*") if path.is_file()}
+        self.assertEqual(left, {"SKILL.md", "notes.md", "references/mine.md", OWNERSHIP_MARKER})
+
+    def test_a_marker_without_a_file_list_is_renewed(self) -> None:
+        (self.delivered / OWNERSHIP_MARKER).write_text(OWNERSHIP_MARKER_TEXT, encoding="utf-8")
+
+        before = audit(instance_path=self.instance)
+        after = sync(instance_path=self.instance)["after"]
+
+        self.assertEqual([item["changed"] for item in before["drift"]], [[OWNERSHIP_MARKER]])
+        self.assertTrue(after["ok"], after)
+
+    def test_a_marker_left_in_a_source_does_not_keep_the_audit_red(self) -> None:
+        (self.source / OWNERSHIP_MARKER).write_text(OWNERSHIP_MARKER_TEXT, encoding="utf-8")
+
+        self.assertTrue(sync(instance_path=self.instance)["after"]["ok"])
+
+    def test_a_relative_link_in_a_source_is_delivered_as_its_content(self) -> None:
+        (self.source.parent / "common.md").write_text("common\n", encoding="utf-8")
+        (self.source / "references" / "common.md").symlink_to("../../common.md")
+        (self.source / "references" / "gone.md").symlink_to("../../gone.md")
+
+        after = sync(instance_path=self.instance)["after"]
+
+        self.assertTrue(after["ok"], after)
+        delivered = self.delivered / "references" / "common.md"
+        self.assertFalse(delivered.is_symlink())
+        self.assertEqual(delivered.read_text(encoding="utf-8"), "common\n")
+
+    def test_a_skill_directory_linked_to_its_source_is_in_sync(self) -> None:
+        shutil.rmtree(self.delivered)
+        self.delivered.symlink_to(self.source)
+
+        before = audit(instance_path=self.instance)
+        after = sync(instance_path=self.instance)["after"]
+
+        self.assertTrue(before["ok"], before)
+        self.assertTrue(after["ok"], after)
+        self.assertFalse((self.source / OWNERSHIP_MARKER).exists())
+
+    def test_a_dropped_file_behind_a_directory_the_owner_linked_survives(self) -> None:
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "old.md").write_text("mine\n", encoding="utf-8")
+        shutil.rmtree(self.delivered / "references" / "dropped")
+        (self.delivered / "references" / "dropped").symlink_to(elsewhere)
+        shutil.rmtree(self.source / "references" / "dropped")
+
+        after = sync(instance_path=self.instance)["after"]
+
+        self.assertTrue(after["ok"], after)
+        self.assertEqual((elsewhere / "old.md").read_text(encoding="utf-8"), "mine\n")
+
+    def test_a_read_only_copy_is_replaced(self) -> None:
+        (self.delivered / "references" / "kept.md").chmod(0o444)
+        (self.source / "references" / "kept.md").write_text("second\n", encoding="utf-8")
+
+        self.assertTrue(sync(instance_path=self.instance)["after"]["ok"])
+
+    def test_a_marker_naming_a_path_outside_the_copy_deletes_nothing_there(self) -> None:
+        outside = self.shell_root / "outside.md"
+        outside.write_text("mine\n", encoding="utf-8")
+        names = json.dumps(["../outside.md", str(outside)])
+        (self.delivered / OWNERSHIP_MARKER).write_text(f"files: {names}\n", encoding="utf-8")
+
+        sync(instance_path=self.instance)
+
+        self.assertTrue(outside.is_file())
+
+
+class UnknownTargetTests(OverlayFixture):
+    def test_a_target_no_manifest_declares_is_refused_by_name(self) -> None:
+        for command in ("audit", "sync"):
+            with self.subTest(command):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    code = main([command, "--targets", "t,typo", "--instance", str(self.instance)])
+
+                self.assertEqual(code, 2)
+                self.assertIn("unknown target: typo (known targets: t)", output.getvalue())
+        self.assertFalse(self.shell_root.exists())
 
 
 class AlternateProductManifestTests(OverlayFixture):

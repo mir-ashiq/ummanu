@@ -149,9 +149,6 @@ class GithubGateHost(CommandHostRuntime):
                 return done(json.dumps({"baseRefName": self.pr_base, "isDraft": False}))
             return done(json.dumps({"title": self.pr_title, "body": self.pr_body}))
         if args[1:3] == ["pr", "edit"]:
-            if "--base" in args:
-                self.pr_base = args[args.index("--base") + 1]
-                return done("https://github.com/example-org/sample/pull/42\n")
             return subprocess.CompletedProcess(args, 1, "", self.GH_PROJECT_CARDS)
         if args[1:3] in (["pr", "close"], ["pr", "reopen"]):
             self.pr_closed_reopened += 1
@@ -173,6 +170,7 @@ class GithubGateHost(CommandHostRuntime):
                 sent = dict(field.split("=", 1) for flag, field in pairwise(args) if flag == "-f")
                 self.pr_title = sent.get("title", self.pr_title)
                 self.pr_body = sent.get("body", self.pr_body)
+                self.pr_base = sent.get("base", self.pr_base)
                 return done("{}")
             if path.endswith("/check-runs"):
                 return done(json.dumps({"total_count": len(self._check_runs), "check_runs": self._check_runs}))
@@ -849,6 +847,85 @@ class DispatcherGateTests(unittest.TestCase):
         self.assertIn("main", create)
         self.assertIn("pipeline/ummanu-633", create)
 
+    def test_a_commit_on_another_branch_of_the_worker_is_what_the_gate_publishes(self) -> None:
+        branch = "pipeline/ummanu-633"
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _build_gated_workspace(Path(tmp), "main", branch)
+            git(ws, "push", "--quiet", "origin", branch)
+            git(ws, "checkout", "--quiet", "-b", "fix")
+            candidate = _commit_file(ws, "fix.txt", "fix\n", "fix")
+            host = GithubGateHost(
+                Path(tmp),
+                self._github_adapter(),
+                pr_open=True,
+                check_runs=[{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+            )
+            result = host.gate_check(self._task(), self._record(ws))
+
+            self.assertEqual(result.status, "green", result.summary)
+            self.assertEqual(self._remote_sha(ws, branch), candidate)
+
+    def _wrong_base_host(self, tmp: str, **gh_errors: str) -> GithubGateHost:
+        return GithubGateHost(
+            Path(tmp),
+            self._github_adapter(),
+            pr_open=True,
+            pr_base="develop",
+            check_runs=[{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+            gh_errors=gh_errors,
+        )
+
+    def test_a_base_repair_cut_off_before_the_close_is_finished_by_the_next_tick(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _build_gated_workspace(Path(tmp), "main", "pipeline/ummanu-633")
+            record = self._record(ws)
+            host = self._wrong_base_host(tmp, **{"pr close": "HTTP 502: Bad Gateway"})
+            with self.assertRaises(GateTransportError):
+                host.gate_check(self._task(), record)
+            self.assertEqual((host.pr_base, host.pr_closed_reopened), ("main", 0))
+            stored = DispatcherRecord.from_json({"gate_retarget": record.gate_retarget}).to_json()
+            self.assertEqual(stored["gate_retarget"], {"number": 42, "base": "develop"})
+
+            host._gh_errors.clear()
+            host.gate_check(self._task(), record)
+            self.assertEqual(host.pr_closed_reopened, 2, "one close and one reopen")
+            host.gate_check(self._task(), record)
+            self.assertEqual(host.pr_closed_reopened, 2, "a finished repair is not repeated")
+
+    def test_a_refused_close_whose_base_is_not_put_back_keeps_the_open_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _build_gated_workspace(Path(tmp), "main", "pipeline/ummanu-633")
+            record = self._record(ws)
+            host = self._wrong_base_host(tmp, **{"pr close": "HTTP 422: refused"})
+            real = host._fake_gh
+
+            def restore_unanswered(args):
+                if "base=develop" in args:
+                    return subprocess.CompletedProcess(args, 1, "", "HTTP 502: Bad Gateway")
+                return real(args)
+
+            with (
+                mock.patch.object(host, "_fake_gh", side_effect=restore_unanswered),
+                self.assertRaises(GateTransportError),
+            ):
+                host.gate_check(self._task(), record)
+            host._gh_errors.clear()
+            host.gate_check(self._task(), record)
+            self.assertEqual((host.pr_base, host.pr_closed_reopened), ("main", 2))
+
+    def test_a_refused_close_leaves_the_base_for_the_next_attempt_to_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _build_gated_workspace(Path(tmp), "main", "pipeline/ummanu-633")
+            host = self._wrong_base_host(tmp, **{"pr close": "HTTP 422: refused"})
+            with self.assertRaisesRegex(HostError, "gate pr close failed for PR #42"):
+                host.gate_check(self._task(), self._record(ws))
+            self.assertEqual(host.pr_base, "develop")
+
+            # The refusal blocked the card, so the next attempt starts from a new record.
+            host._gh_errors.clear()
+            host.gate_check(self._task(), self._record(ws))
+            self.assertEqual((host.pr_base, host.pr_closed_reopened), ("main", 2))
+
     def test_github_gate_reuses_existing_open_pr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = _build_gated_workspace(Path(tmp), "main", "pipeline/ummanu-633")
@@ -1138,10 +1215,10 @@ class DispatcherGateTests(unittest.TestCase):
             self.assertEqual(record.gate_published_ref, {"branch": branch, "sha": candidate})
 
     def test_a_lease_refusal_is_an_answer_and_a_dead_remote_is_not(self) -> None:
-        """`_backend_answered` has to keep these apart with the lease in play: the refusal below is
+        """`backend_answered` has to keep these apart with the lease in play: the refusal below is
         git 2.43.0's own text for a push whose lease was stale, and the remote produced it. A
         transport failure on the same command is still no answer at all."""
-        from ummanu.dispatch.github_ci import _backend_answered
+        from ummanu.dispatch.github_ci import backend_answered
 
         push = ["git", "-C", "/ws", "push", "--force-with-lease=refs/heads/x:" + "a" * 40, "origin", "x:x"]
         refused = (
@@ -1153,8 +1230,8 @@ class DispatcherGateTests(unittest.TestCase):
             "fatal: unable to access 'https://github.com/example-org/sample.git/': "
             "Could not resolve host: github.com"
         )
-        self.assertTrue(_backend_answered(refused, push))
-        self.assertFalse(_backend_answered(silence, push))
+        self.assertTrue(backend_answered(refused, push))
+        self.assertFalse(backend_answered(silence, push))
 
     # --- secretary-1439: the PR carries the task, not a fixed stub ---
 

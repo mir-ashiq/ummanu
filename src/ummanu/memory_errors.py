@@ -11,6 +11,12 @@ class MemoryValidationError(MemoryProtocolError):
     pass
 
 
+class MemoryFactExistsError(MemoryValidationError):
+    def __init__(self, fact_id: str, *, same_content: bool) -> None:
+        super().__init__(f"memory fact already exists: {fact_id}")
+        self.same_content = same_content
+
+
 class MemoryPermissionError(MemoryProtocolError):
     pass
 

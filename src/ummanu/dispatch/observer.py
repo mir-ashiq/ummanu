@@ -278,7 +278,7 @@ def _reconcile_open_sprint(
             return reconcile_outcome(
                 "ok", ref, "observer-waiting", head=record.head, launches=record.launches
             )
-        if record.state in {"waiting", "idle-grace"}:
+        if record.state in {"waiting", "idle-grace", "unreachable"}:
             _set_observer_state(record, "running")
         return reconcile_outcome("ok", ref, "observer-live", head=record.head, launches=record.launches)
     # Recovery runs for unacknowledged work and for a positively dead head, queue or no queue. The fence asks
@@ -296,9 +296,10 @@ def _reconcile_open_sprint(
             return _cursor_unavailable(ref, record, event["reason"])
         if event["pending"]:
             pending_event = event
-        elif record.state == "deferred":
+        elif record.state == "deferred" or record.abandoned_handle:
             # `deferred` is a bring-up this tick still owes, held to its persisted backoff by the deferral
-            # branch below. Answering `idle` here would drop that launch and its counter.
+            # branch below. Answering `idle` here would drop that launch and its counter. A head that never
+            # received the sprint owes one too, whatever state an earlier tick left on its record.
             dead_head_bringup = head_is_dead
         elif not head_is_dead and head_liveness and not head_liveness["pid_known"] and not head_process_alive:
             # The fence holds this sprint on the same unread identity, so it is not an idle head.
@@ -335,6 +336,14 @@ def _reconcile_open_sprint(
             # It carries no batch: inventing one would replay work the previous head acknowledged. The drain,
             # the backoff and the conditional stop below still apply.
             dead_head_bringup = True
+    elif record is not None and record.state == "pending" and record.delivery.stage != DeliveryStage.IDLE:
+        # A `pending` record is relaunched whatever its queue says. The batch its previous head left open goes
+        # with it, or the new head is measured against that head's run and deadline.
+        event = event_state or _observer_event_state(runtime, ref, record)
+        if not event.get("known", True):
+            return _cursor_unavailable(ref, record, event["reason"])
+        if event["pending"]:
+            pending_event = event
     if pause_mode == "drain":
         # A dead observer is a bring-up, so under a drain it waits for the resume and the host is not touched.
         # The record is still written: outside readers need the head profile and the reason, and the resume

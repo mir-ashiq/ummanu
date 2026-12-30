@@ -475,8 +475,9 @@ with its recorded answer still settled. Initial and answer follow-ups use one cu
 rule: closed/superseded cards and new handovers win over turn outcomes; failed execution escalates
 immediately, and queued/running or not-yet-submitted work escalates at 30 minutes from the durable
 claim or answer time. Retries preserve that clock and submission ID. An unavailable PO read is degraded
-evidence. An interrupted follow-up retains the intentional stop; an interrupted initial turn keeps
-its existing Blocked route. Another owner turn requires another explicit handover.
+evidence. A follow-up stopped by the owner waits without escalation. Any other interruption of the
+follow-up triggers one immediate escalation for the answer episode. An interrupted initial turn goes
+to Blocked. Another owner turn requires another explicit handover.
 
 Recording an answer applies no standing grant. The PO may quote/reference an already recorded
 standing decision as its basis. New sprint authority goes through `sprint record-owner-decisions`
@@ -564,7 +565,8 @@ of the outcome and the fact), before anything is delivered, and it is never over
 
 - `target_reached`: the run completed, whatever its conclusion; a run concluding `failure` is still
   `target_reached`, and the result carries the conclusion, `html_url` and timestamps. For a card, the
-  state it reached; for a time, the time;
+  first of the target states it entered since the wait was created, by the card's audit, also when it has
+  left that state again, else the target state it stands in; for a time, the time;
 - `cancelled`: the card carries a cancel (below);
 - `source_unreachable`: GitHub answered 404, 410, or 403 that is not a rate limit (no access); or the
   named card does not exist. Transient errors (no answer, 5xx, 429, a 403 rate limit, a card read that
@@ -578,8 +580,9 @@ a definitive answer and an expired transient window) reaches it as a candidate. 
 first candidate is frozen as it is. At or past the deadline the only outcome frozen is
 `deadline_passed`, with one exception: a `target_reached` whose own source time puts it at or before
 the deadline. That time is the completed run's `updated_at` (a completed run is not updated again
-unless it is rerun, which makes it not completed), the `occurred_at` of the card's latest audited
-transition into the state it reached, or the target time itself. A cancel, a 404/410/403 or a transient
+unless it is rerun, which makes it not completed), the `occurred_at` of the card's first audited
+transition into a target state since the wait was created (its latest one into the state it stands in,
+when there is none), or the target time itself. A cancel, a 404/410/403 or a transient
 window that ran out, observed after the deadline, is `deadline_passed`, never its own outcome; so is a
 run that completed after the deadline however long the dispatcher was away. The result then records
 what was seen after the deadline (`seen_after_deadline`).
@@ -653,8 +656,9 @@ taken) and `cancel`. `state` is `waiting` (nothing frozen), `result_ready` (`tar
 frozen, delivery not complete), `delivered` (every address accepted), or the outcome itself:
 `cancelled`, `deadline_passed`, `source_unreachable`.
 
-A wait card moved back to Ready by hand is claimed again, keeps its frozen result and its delivery
-records, and ends the same way at once: a wait is not restarted; cut a new one.
+Moving a wait card back to Ready by hand gives it a new claim. The terminal move uses the attempt ID
+of that claim, even when a later tick finishes the move. The frozen result and delivery records stay
+on the card, so no recipient gets a second copy. To start a fresh wait, create a new card.
 
 ### Cards outside a sprint
 
@@ -750,7 +754,8 @@ same one `entity.updated` event, alone or together with a project change; an emp
 `validation`. `product archive` moves an active Product along the declared active -> archived edge:
 PO-only, a non-empty literal reason, a `[product:archived]` board comment and one `product.archived`
 audit event. Nothing is deleted: the archived Product keeps its title, description, projects and
-history, `product list` shows it with `closed: true`, and it takes no new issue and no edit. A Product
+history, `product list` shows it with `closed: true`, and it takes no new or reopened issue, no sprint
+and no edit. A Product
 with an open issue, or with an open or stopped sprint, is refused as `validation` before any write, so
 its issues are closed or moved to another Product first; archiving an archived Product is `closed`,
 and a repeat of the request id replays. Every new issue requires its Product, one kind (`bug`, `feature`,

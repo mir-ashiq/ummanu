@@ -35,8 +35,9 @@ from ummanu.board import migrate, release_migrations, schema_gate
 from ummanu.board.production_rights import ACTIVATION_OPERATION_REQUEST_PREFIX, touches_production
 from ummanu.board.sql_cards import SqlCardClient
 from ummanu.board.store import BoardStoreConfig
-from ummanu.dispatch import release_activation, release_lifecycle
+from ummanu.dispatch import post_merge, release_activation, release_lifecycle
 from ummanu.dispatch.host import CommandHostRuntime
+from ummanu.dispatch.observer_events import render_observer_wake_context
 from ummanu.dispatch.production_checkout import ProductionActivationRefused
 from ummanu.dispatch.runtime import DispatcherRuntime
 from ummanu.dispatch.runtime_preflight import PACKAGE
@@ -151,6 +152,10 @@ class _ReleaseHost(CommandHostRuntime):
             if args[:3] == ["gh", "pr", "merge"]:
                 git(self.workspace, "push", "--quiet", "origin", f"{BRANCH}:main")
                 return subprocess.CompletedProcess(list(args), 0, "", "")
+            if args[:3] == ["gh", "pr", "list"]:
+                head = git(self.workspace, "rev-parse", BRANCH)
+                row = {"headRefOid": head, "baseRefName": "main", "mergeCommit": {"oid": head}}
+                return subprocess.CompletedProcess(list(args), 0, json.dumps([row]), "")
             if "mergeCommit" in args:
                 return subprocess.CompletedProcess(list(args), 0, git(self.workspace, "rev-parse", BRANCH) + "\n", "")
             return subprocess.CompletedProcess(list(args), 0, json.dumps({"baseRefName": "main", "isDraft": False}), "")
@@ -896,7 +901,7 @@ class RefusedActivationOnTheBoardTests(DispatcherRuntimeFixture, ReleaseFixture,
         with mock.patch.object(self.writer.audit, "append", side_effect=refuse_operation_audit):
             outcome = self.release_card(record, records, payload)
         self.assertEqual(outcome["status"], "degraded")
-        self.assertIn("audit_pending", outcome["reason"])
+        self.assertIn("no repair is owed", outcome["reason"])
         owed = self.obligation()
         self.assertEqual(self.operations(), [])
         self.assertIsNone(self.writer.audit.committed_event(owed["operation"]["request_id"]))
@@ -1038,6 +1043,34 @@ class RefusedActivationOnTheBoardTests(DispatcherRuntimeFixture, ReleaseFixture,
         self.runtime.production_tick()
         self.assertEqual(len(self.operations()), 1)
         self.assertEqual(git(self.production, "rev-parse", "HEAD"), self.old)
+
+    def test_the_refused_activation_s_merge_is_watched_and_its_red_result_reaches_the_card(self) -> None:
+        record, records, payload = self.arrange(ci="github")
+
+        outcome = self.release_card(record, records, payload)
+
+        self.assertEqual(outcome["status"], "blocked")
+        state = self.runtime.production_state.load()
+        self.assertEqual(post_merge.watches(state), {})
+        [watch] = state[post_merge.RESULT_WATCHES_KEY].values()
+        self.assertEqual((watch["merge_sha"], watch["base"], watch["merge_path"]), (self.target, "main", "github-pr"))
+        # The PO takes the card up again before CI answers: the result still arrives, once.
+        self.writer.move(role="po", actor="po", reference=CARD_REF, target="ready", reason="another round",
+                         sprint_override=True, sprint_override_reason="another round",
+                         request_id="rework-before-ci")
+        self.restart()
+        red = {"result": "red", "runs": [], "failed_checks": ["unit"], "classification": "implementation"}
+        with mock.patch.object(post_merge, "_read_ci", return_value=red):
+            self.runtime.production_tick()
+            self.runtime.production_tick()
+        [fact] = [event["payload"]["post_merge_ci"] for event in self.writer.audit.events(CARD_REF)
+                  if (event.get("payload") or {}).get("post_merge_ci")]
+        self.assertEqual((fact["result"], fact["merge_sha"]), ("red", self.target))
+        wake = render_observer_wake_context({"ref": SPRINT, "comments": []}, change="linked-card",
+                                            post_merge=[{**fact, "event_id": "evt-red"}])
+        self.assertIn("activation of this merge was refused", wake)
+        self.assertNotIn("dispose-post-merge", wake)
+        self.assertEqual(self.runtime.production_state.load()[post_merge.RESULT_WATCHES_KEY], {})
 
     def test_the_dispatcher_creates_no_other_operation(self) -> None:
         self.start_dispatcher()

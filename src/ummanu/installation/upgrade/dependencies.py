@@ -10,12 +10,14 @@ from pathlib import Path
 from typing import Any
 
 from ummanu import _proc
+from ummanu._fsutil import fsync_directory
 from ummanu.board.store import store_path
 from ummanu.infra import process_receipts
 from ummanu.infra.process_receipts import ReceiptError
 from ummanu.installation.upgrade.checkout import (
     _git_tracked_digest,
     _touches,
+    run_as_checkout_owner,
 )
 from ummanu.installation.upgrade.types import (
     DEPENDENCY_PATHS,
@@ -26,6 +28,7 @@ from ummanu.installation.upgrade.types import (
     _memory_unit_prefix,
     _upgrade_receipt_path,
 )
+from ummanu.state_repo import StateRepoError
 
 RUFF_VERSION_RE = re.compile(r"^ruff==([^;\s]+)$")
 
@@ -193,6 +196,23 @@ def _write_dependency_receipt(
     )
 
 
+def _remove_dependency_receipt(context: UpgradeContext) -> None:
+    """A venv pip is changing matches no checkout until the install succeeds.
+
+    A directory in the receipt's place is never read as one and is not ours to delete.
+    """
+    path = _upgrade_receipt_path(context, DEPENDENCY_RECEIPT_RELATIVE)
+    if path.is_dir() and not path.is_symlink():
+        return
+    try:
+        path.unlink()
+        fsync_directory(path.parent)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ReceiptError(f"could not remove dependency receipt {path}: {exc}") from None
+
+
 def step_dependencies(context: UpgradeContext) -> StepResult:
     """Install the product into its venv when the venv does not match the checkout.
 
@@ -236,7 +256,12 @@ def step_dependencies(context: UpgradeContext) -> StepResult:
             "dependencies", "changed", f"would reinstall the product into .venv ({compared}): {reason}"
         )
     try:
-        _proc.run(
+        _remove_dependency_receipt(context)
+    except ReceiptError as exc:
+        return StepResult("dependencies", "failed", f"did not start pip install: {exc}")
+    try:
+        run_as_checkout_owner(
+            context.product_root,
             [
                 str(venv_python),
                 "-m",
@@ -246,12 +271,14 @@ def step_dependencies(context: UpgradeContext) -> StepResult:
                 "-e",
                 f"{context.product_root}[{listed}]",
             ],
+            label="pip install",
             timeout=900,
+            writes=(venv,),
             check=True,
         )
     except subprocess.CalledProcessError as exc:
         return StepResult("dependencies", "failed", f"pip install exited {exc.returncode}")
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, StateRepoError, subprocess.TimeoutExpired):
         return StepResult("dependencies", "failed", "pip install could not run")
     context.code_changed = True
     try:

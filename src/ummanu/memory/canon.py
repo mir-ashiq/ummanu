@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, ClassVar
 
 import yaml
 
@@ -91,11 +91,18 @@ def scope_for_relative(path: Path) -> str:
     return "global" if top == "global" else f"project:{top}"
 
 
+class _TextLoader(yaml.SafeLoader):
+    """Safe YAML whose plain scalars stay the text they were written as; `<<` and `=` keep their meaning."""
+
+    yaml_implicit_resolvers: ClassVar = {key: yaml.SafeLoader.yaml_implicit_resolvers[key] for key in "<="}
+
+
 def parse_frontmatter(raw: str) -> tuple[dict[str, Any], str]:
     """Split a fact on whole ``---`` lines, preserving the body's line endings.
 
     A fact without an opening delimiter is plain Markdown. An opened block must close and hold a YAML
-    mapping or nothing; otherwise writers and indexers refuse it.
+    mapping or nothing; otherwise writers and indexers refuse it. Every scalar under ``tags`` is the text
+    it was written as, also where YAML reads a number, a boolean or a date.
     """
     opening = FRONTMATTER_DELIMITER.match(raw)
     if opening is None:
@@ -103,14 +110,18 @@ def parse_frontmatter(raw: str) -> tuple[dict[str, Any], str]:
     closing = FRONTMATTER_DELIMITER.search(raw, opening.end())
     if closing is None:
         raise MemoryValidationError("fact frontmatter is not closed")
+    block = raw[opening.end() : closing.start()]
     try:
-        loaded = yaml.safe_load(raw[opening.end() : closing.start()])
+        loaded = yaml.safe_load(block)
+        as_written = yaml.load(block, Loader=_TextLoader)
     except (yaml.YAMLError, ValueError):
         raise MemoryValidationError("fact frontmatter is invalid YAML") from None
     if loaded is None:
         loaded = {}
     if not isinstance(loaded, dict):
         raise MemoryValidationError("fact frontmatter must be a mapping")
+    if loaded.get("tags") is not None:
+        loaded["tags"] = as_written["tags"]
     return {str(key): value for key, value in loaded.items()}, raw[closing.end() :]
 
 
@@ -118,10 +129,11 @@ def parse_fact_text(raw: str, path: str | Path, fact_id: str | None = None) -> d
     rel = Path(path)
     meta, body = parse_frontmatter(raw)
     tags = meta.get("tags")
-    if isinstance(tags, str):
-        tag_text = tags
+    # A stored fact with a nested tag still indexes: one fact must not stop the load of the others.
+    if isinstance(tags, (list, dict, set)):
+        tag_text = ",".join(map(str, tags)) or None
     else:
-        tag_text = ",".join(tags) if tags else None
+        tag_text = None if tags is None else str(tags)
     return {
         "id": fact_id or str(rel.with_suffix("")),
         "path": str(rel),

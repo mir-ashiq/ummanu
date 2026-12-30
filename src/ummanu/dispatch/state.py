@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from ummanu.dispatch.head_vitality_episode import VitalityEpisode
 
 # Claim skips: the pass records one for a Ready card and goes on to the next.
+CLAIM_SKIP_HEAD_UNAVAILABLE = "head-unavailable"
 CLAIM_SKIP_RESOURCE_NOT_READY = "resource-not-ready"
 CLAIM_SKIP_FAILOVER_COLLAPSE = "failover-collapses-roles"
 # The project's remote did not answer the bounded Git access preflight. That proves nothing about the
@@ -42,6 +43,7 @@ CLAIM_SKIP_SPRINT_RESERVATION_UNVERIFIABLE = "sprint-reservation-unverifiable"
 CLAIM_SKIP_OLD_HEAD_STOP_UNCONFIRMED = "old-head-stop-unconfirmed"
 CLAIM_SKIP_ACTIONS = frozenset(
     {
+        CLAIM_SKIP_HEAD_UNAVAILABLE,
         CLAIM_SKIP_RESOURCE_NOT_READY,
         CLAIM_SKIP_FAILOVER_COLLAPSE,
         CLAIM_SKIP_GIT_ACCESS_UNREACHABLE,
@@ -773,8 +775,11 @@ class DispatcherRecord:
     # The card branch and object id the gate last published: the lease that fences its next rewrite of
     # that ref. A remote sitting anywhere else is a foreign push the gate refuses to clobber.
     gate_published_ref: PersistedGatePublishedRef = field(default_factory=PersistedGatePublishedRef)
-    # The pull request merge this release asked GitHub for: its exact `sha` and the count of `attempts`.
-    # Written before the request, so a later tick can ask whether that merge landed.
+    # The pull request base repair under way: its `number` and the `base` it had. Empty is none.
+    gate_retarget: dict[str, Any] = field(default_factory=dict)
+    # The merge this release asked the remote for: its exact `sha`, the count of `attempts` and, once
+    # GitHub accepted the merge command, `accepted_at`. Written before the request, so a later tick can
+    # ask whether that merge landed.
     release_merge_intent: dict[str, Any] = field(default_factory=dict)
     # The last checkout a mechanical gate or red review rejected in this attempt, classified from the
     # structured result before any card comment. A same-SHA report may retry the gate after an
@@ -851,6 +856,8 @@ class DispatcherRecord:
     review_waiting_since: float = 0.0
     review_respawns: int = 0
     review_started_at: float = 0.0
+    # The kernel boot the review head was launched in; empty on a record that never stored one.
+    review_launch_boot: str = ""
     review_progress_at: float = 0.0
     review_idle_since: float = 0.0
     review_idle_confirmations: int = 0
@@ -871,6 +878,9 @@ class DispatcherRecord:
     review_head_run: PersistedHeadRun = field(default_factory=PersistedHeadRun)
     worker_run: PersistedRoutingHeadSnapshot = field(default_factory=PersistedRoutingHeadSnapshot)
     review_run: PersistedRoutingHeadSnapshot = field(default_factory=PersistedRoutingHeadSnapshot)
+    # Confirmed stops without delivery across replacement heads. A green reviewer uses the
+    # review infrastructure budget instead, so its candidate stays available to the operator.
+    undeliverable_launches: int = 0
     # Consecutive ticks whose reviewer launch came up but could not be finished and kept its intent. This
     # never blocks the card, since the head may still be running; past the stuck ceiling one operator
     # escalation is emitted. Reset when a reviewer takes the checkout.
@@ -975,6 +985,7 @@ class DispatcherRecord:
             "gate_pr_authorship": self.gate_pr_authorship.to_json(),
             "gate_published_ref": self.gate_published_ref.to_json(),
             # Omitted when empty, like the conditional keys below, so other records keep their released shape.
+            **({"gate_retarget": dict(self.gate_retarget)} if self.gate_retarget else {}),
             **(
                 {"release_merge_intent": dict(self.release_merge_intent)} if self.release_merge_intent else {}
             ),
@@ -1007,6 +1018,7 @@ class DispatcherRecord:
             "review_progress_at": self.review_progress_at,
             "review_respawns": self.review_respawns,
             "review_started_at": self.review_started_at,
+            **({"review_launch_boot": self.review_launch_boot} if self.review_launch_boot else {}),
             "review_waiting_since": self.review_waiting_since,
             "review_verdict_prompted_run": self.review_verdict_prompted_run,
             "rejected_done_reports": self.rejected_done_reports,
@@ -1041,6 +1053,9 @@ class DispatcherRecord:
             "review_head_run": self.review_head_run.to_json(),
             "worker_run": self.worker_run.to_json(),
             "review_run": self.review_run.to_json(),
+            **(
+                {"undeliverable_launches": self.undeliverable_launches} if self.undeliverable_launches else {}
+            ),
             "review_launch_aborts": self.review_launch_aborts,
             "review_infra_failures": self.review_infra_failures,
             "review_infra_error": self.review_infra_error,
@@ -1144,6 +1159,7 @@ class DispatcherRecord:
             gate_infrastructure_rerun_reason=str(payload.get("gate_infrastructure_rerun_reason") or ""),
             gate_pr_authorship=PersistedGatePrAuthorship.from_value(payload.get("gate_pr_authorship")),
             gate_published_ref=PersistedGatePublishedRef.from_value(payload.get("gate_published_ref")),
+            gate_retarget=dict(payload.get("gate_retarget") or {}),
             release_merge_intent=dict(payload.get("release_merge_intent") or {}),
             rejected_sha=str(payload.get("rejected_sha") or ""),
             rejected_failure_class=str(payload.get("rejected_failure_class") or "substantive"),
@@ -1166,6 +1182,7 @@ class DispatcherRecord:
             worker_leaf=str(payload.get("worker_leaf") or ""),
             worker_pid_file=str(payload.get("worker_pid_file") or ""),
             review_pid_file=str(payload.get("review_pid_file") or ""),
+            undeliverable_launches=int(payload.get("undeliverable_launches") or 0),
             review_launch_aborts=int(payload.get("review_launch_aborts") or 0),
             review_infra_failures=int(payload.get("review_infra_failures") or 0),
             review_infra_error=str(payload.get("review_infra_error") or ""),
@@ -1216,6 +1233,7 @@ class DispatcherRecord:
             review_waiting_since=float(payload.get("review_waiting_since") or 0.0),
             review_respawns=int(payload.get("review_respawns") or 0),
             review_started_at=float(payload.get("review_started_at") or 0.0),
+            review_launch_boot=str(payload.get("review_launch_boot") or ""),
             review_progress_at=float(payload.get("review_progress_at") or 0.0),
             review_idle_since=float(payload.get("review_idle_since") or 0.0),
             review_idle_confirmations=int(payload.get("review_idle_confirmations") or 0),
@@ -1276,6 +1294,20 @@ def attempt_request_id(attempt_id: str, action: str, reference: str, suffix: str
     if suffix:
         parts.append(suffix)
     return "-".join(request_token(part) for part in parts)
+
+
+def latest_claim_attempt(events: list[dict[str, Any]], ref: str) -> str | None:
+    """Recover the last dispatcher claim from a card's audit in claim order."""
+    prefix, suffix = "dispatcher-", f"-claim-{request_token(ref)}"
+    for event in reversed(events):
+        request_id = str(event.get("request_id") or "")
+        if (
+            request_id.startswith(prefix)
+            and request_id.endswith(suffix)
+            and len(request_id) > len(prefix + suffix)
+        ):
+            return request_id[len(prefix) : -len(suffix)]
+    return None
 
 
 def request_token(value: str) -> str:

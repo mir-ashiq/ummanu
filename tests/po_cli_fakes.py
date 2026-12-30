@@ -5,6 +5,7 @@ Each fake logs its argv, cwd, stdin, `$UMMANU_PO_SESSION` and `$UMMANU_PO_REQUES
 changes behaviour on words in the owner's message:
 `SLEEP` keeps the turn running with a child in its process group, `GATE` keeps it running until the
 file `$FAKE_LOG.gate` exists, `FAIL` exits non-zero, `SILENT` exits zero without a final answer,
+`RECONNECT` makes Codex report a retry and continue, and
 `NOPERSIST` makes Claude save no conversation. While the file `$FAKE_LOG.quota-<cli>` exists, that
 CLI refuses every turn with its provider's own spent-usage-limit message, as the real one does; Codex's
 names a reset (`codex_quota_wall`) three days after the refusal, so it never expires with the calendar.
@@ -23,9 +24,15 @@ set, so a test never writes into a real Codex home.
 
 from __future__ import annotations
 
+import contextlib
 import inspect
+import os
+import signal
 import subprocess
+import threading
 import time
+
+from ummanu.po.runner import PoRunner
 
 
 def unscoped_test_launch(session, seq, argv, files, environment, spec):
@@ -38,12 +45,15 @@ def unscoped_test_launch(session, seq, argv, files, environment, spec):
         )
 
 SETTLE_SECONDS = 30
+STOP_SECONDS = 10
 # The full id the fake Claude reports for each alias it may be given.
 FAKE_CLAUDE_RESOLVED = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5", "fable": "claude-fable-5-1"}
 
 FAKE_CLAUDE = r"""#!/usr/bin/env python3
 import json, os, subprocess, sys, time
 prompt = sys.stdin.read()
+# A new conversation repeats earlier messages; only the turn's own input changes the behaviour.
+words = prompt.rsplit("--- end of history ---", 1)[-1]
 argv = sys.argv[1:]
 log = os.environ["FAKE_LOG"]
 with open(log, "a") as handle:
@@ -72,26 +82,26 @@ if account is None and os.path.exists(log + ".quota-claude"):
     print(json.dumps({"type": "result", "subtype": "success", "is_error": True, "session_id": session,
                       "result": "You've hit your weekly limit \u00b7 resets 1am (UTC)"}))
     sys.exit(1)
-if "NOPERSIST" not in prompt:
+if "NOPERSIST" not in words:
     with open(saved_path, "a") as handle:
         handle.write(session + "\n")
 print(json.dumps({"type": "system", "subtype": "init", "session_id": session}), flush=True)
 print(json.dumps({"type": "assistant", "message": {"content": [
     {"type": "thinking", "thinking": "THINKING-SECRET"},
     {"type": "tool_use", "name": "Bash", "input": {"command": "TOOL-CALL-SECRET"}}]}}), flush=True)
-if "GATE" in prompt:
+if "GATE" in words:
     gate, deadline = log + ".gate", time.time() + 60
     while not os.path.exists(gate) and time.time() < deadline:
         time.sleep(0.02)
-if "SLEEP" in prompt:
+if "SLEEP" in words:
     child = subprocess.Popen(["sleep", "300"])
     with open(log + ".pids", "a") as handle:
         handle.write(f"{os.getpid()} {child.pid}\n")
     time.sleep(300)
-if "FAIL" in prompt:
+if "FAIL" in words:
     print("boom from fake claude", file=sys.stderr)
     sys.exit(3)
-if "SILENT" in prompt:
+if "SILENT" in words:
     sys.exit(0)
 model = argv[argv.index("--model") + 1]
 resolved = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5", "fable": "claude-fable-5-1"}.get(model, model)
@@ -133,6 +143,9 @@ resume = argv[:2] == ["exec", "resume"]
 thread = argv[-2] if resume else "019a-fake-thread"
 out = argv[argv.index("-o") + 1]
 print(json.dumps({"type": "thread.started", "thread_id": thread}), flush=True)
+if "RECONNECT" in prompt:
+    message = "Reconnecting... 1/5 (unexpected status 503 Service Unavailable)"
+    print(json.dumps({"type": "error", "message": message}), flush=True)
 if os.path.exists(log + ".quota-codex"):
     message = codex_quota_message(time.time())
     print(json.dumps({"type": "error", "message": message}), flush=True)
@@ -172,6 +185,36 @@ with open(out, "w") as handle:
     handle.write(f"codex {'resume' if resume else 'new'} {thread}: {prompt}\n")
 print(json.dumps({"type": "turn.completed"}))
 """
+
+
+def join_thread(thread: threading.Thread, timeout: float = STOP_SECONDS) -> None:
+    thread.join(timeout)
+    if thread.is_alive():
+        raise AssertionError(f"{thread.name} did not stop before fixture cleanup")
+
+
+def kill_live_turns(*runners: PoRunner) -> None:
+    """Kill every live turn and wait for its waiter, which writes the data directory until it ends."""
+    waiters = []
+    for runner in runners:
+        with runner._lock:
+            waiters.extend(runner._live.values())
+    deadline = time.monotonic() + STOP_SECONDS
+    killed = set()
+    while waiters:
+        for live in waiters:
+            # A waiter may relaunch its turn, so its current process can be a new one.
+            process = live.process
+            if process not in killed:
+                killed.add(process)
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+        for live in waiters:
+            live.thread.join(0.05)
+        waiters = [live for live in waiters if live.thread.is_alive()]
+        if waiters and time.monotonic() >= deadline:
+            names = ", ".join(live.thread.name for live in waiters)
+            raise AssertionError(f"{names} did not stop before fixture cleanup")
 
 
 def eventually(predicate, message: str, timeout: float = SETTLE_SECONDS) -> None:

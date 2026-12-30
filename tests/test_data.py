@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -19,6 +20,7 @@ from tests.owner_checkpoint_fixtures import bell_rows
 from tests.po_checkpoint_fixtures import FINISHED, MOMENT, po_records, seed_po
 from tests.sql_backend_fixtures import card_store
 from ummanu import memory_journal
+from ummanu.automations.agents.curator import memory_protocol
 from ummanu.board.close_checkpoint import read_checkpoint_close_facts, require_close_set_parity
 from ummanu.board.origin_checkpoint import read_checkpoint_outbox, require_outbox_parity
 from ummanu.board.origin_outbox import OriginOutboxStore
@@ -159,6 +161,78 @@ class DataLayoutTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "could not write data manifest"),
             ):
                 init_layout(data_dir)
+
+
+class CuratorMemoryWriteTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from ummanu.runtime.state import AgentState
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.state = AgentState("curator", root / "agent")
+        self.data_dir = root / "data"
+        self.file = root / "fact.md"
+        self.file.write_text("---\ncreated: 2000-01-01\n---\nfirst version\n", encoding="utf-8")
+        self.request = memory_protocol.MemoryWriteRequest(
+            instance=init_instance_repo(root / "instance"),
+            actor="curator:claude/session",
+            scope="global",
+            slug="deploy",
+            fact_file=self.file,
+            data_dir=self.data_dir,
+        )
+        self.target = memory_facts_dir(self.request.instance) / "global" / "deploy.md"
+
+    def test_only_identical_facts_are_successful_skips(self) -> None:
+        memory_protocol.write_fact(self.state, self.request)
+        original = self.target.read_bytes()
+        result = memory_protocol.write_fact(self.state, self.request)
+        self.assertEqual(result["op"], "skip")
+
+        self.file.write_text("---\ncreated: 2000-01-01\n---\na different fact\n", encoding="utf-8")
+        with self.assertRaises(memory_protocol.MemoryProtocolError) as caught:
+            memory_protocol.write_fact(self.state, self.request)
+        self.assertEqual(caught.exception.payload["error"], "validation")
+        self.assertEqual(self.target.read_bytes(), original)
+
+    def lock_commit(self) -> None:
+        def run(args, *, check, **kwargs):
+            if "commit" in args:
+                self.propose_id = args[args.index("--propose-id") + 1]
+                with memory_journal._memory_journal_lock(self.data_dir / "memory"):
+                    return subprocess.run(args, check=check, **kwargs)
+            return subprocess.run(args, check=check, **kwargs)
+
+        with self.assertRaises(memory_protocol.MemoryProtocolError) as caught:
+            memory_protocol.write_fact(self.state, self.request, runner=run)
+        self.assertEqual(caught.exception.payload["error"], "locked")
+
+    def test_retry_reuses_the_proposal_for_unchanged_input(self) -> None:
+        self.lock_commit()
+        result = memory_protocol.write_fact(self.state, self.request)
+        self.assertEqual(result["propose_id"], self.propose_id)
+
+    def test_retry_rejects_a_missing_input_file(self) -> None:
+        self.lock_commit()
+        self.file.unlink()
+        with self.assertRaises(memory_protocol.MemoryProtocolError) as caught:
+            memory_protocol.write_fact(self.state, self.request)
+        self.assertEqual(caught.exception.payload["error"], "validation")
+        self.assertFalse(self.target.exists())
+
+    def test_retry_commits_the_corrected_file(self) -> None:
+        self.lock_commit()
+        self.file.write_text("corrected version\n", encoding="utf-8")
+        memory_protocol.write_fact(self.state, self.request)
+        self.assertIn("corrected version", self.target.read_text(encoding="utf-8"))
+
+    def test_retry_uses_corrected_metadata_with_unchanged_text(self) -> None:
+        from dataclasses import replace
+
+        self.lock_commit()
+        memory_protocol.write_fact(self.state, replace(self.request, tags="corrected"))
+        self.assertIn("corrected", self.target.read_text(encoding="utf-8"))
 
 
 class ExportTests(unittest.TestCase):
@@ -1539,6 +1613,89 @@ class ExportTests(unittest.TestCase):
             ],
         )
 
+    def test_exports_read_the_current_layout_beside_the_legacy_places(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            data_dir, claude, orca = root / "ummanu-data", root / "claude", root / "orca"
+            sessions = data_dir / "codex-home" / "sessions"
+            for path in (
+                claude / "project" / "one.jsonl",
+                sessions / "2026" / "rollout-two.jsonl",
+                data_dir / "workspaces" / "ummanu" / "7-current" / "TASK.md",
+                data_dir / "workspaces" / "ummanu" / "7-current" / "REVIEW.md",
+                orca / "ummanu" / "7-current" / "TASK.md",
+            ):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"{path}\n", encoding="utf-8")
+
+            with (
+                mock.patch.dict(os.environ),
+                mock.patch.object(data_module, "CLAUDE_PROJECTS_DIR", claude),
+                mock.patch.object(data_module, "CODEX_SESSIONS_DIR", root / "no-codex"),
+                mock.patch.object(data_module, "ORCA_WORKSPACES_ROOT", orca),
+            ):
+                for name in ("UMMANU_DATA_DIR", "UMMANU_INSTANCE", "UMMANU_CODEX_HOME", "TA_CODEX_HOME"):
+                    os.environ.pop(name, None)
+                transcripts = export_transcripts(data_dir, copy=True)
+                copies = {path.name for path in (data_dir / "transcripts" / "copies").rglob("*.jsonl")}
+                artifacts = export_artifacts(data_dir)
+                shutil.rmtree(data_dir / "workspaces")
+                without_workspaces = export_artifacts(data_dir)
+                shutil.rmtree(sessions)
+                without_login = export_transcripts(data_dir)
+                (data_dir / "codex-home" / "auth.json").write_text("{}", encoding="utf-8")
+                without_sessions = export_transcripts(data_dir)
+
+        self.assertEqual(copies, {"one.jsonl", "rollout-two.jsonl"})
+        self.assertEqual(dict(transcripts.found), {str(claude): 1, str(sessions): 1})
+        self.assertEqual(transcripts.missing, ())
+        self.assertEqual(dict(artifacts.found), {str(data_dir / "workspaces"): 2, str(orca): 1})
+        self.assertEqual(artifacts.missing, ())
+        self.assertEqual(without_workspaces.missing, (str(data_dir / "workspaces"),))
+        self.assertEqual(without_login.missing, ())
+        self.assertEqual(without_sessions.missing, (str(sessions),))
+
+    def test_a_workspace_removed_during_the_export_is_left_out(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = Path(tmpdir).resolve() / "ummanu-data"
+            for name in ("7-kept", "8-removed"):
+                (data_dir / "workspaces" / "ummanu" / name).mkdir(parents=True)
+                (data_dir / "workspaces" / "ummanu" / name / "TASK.md").write_text(name, encoding="utf-8")
+            listed = data_module._task_artifact_docs
+
+            def list_then_remove(root):
+                docs = listed(root)
+                shutil.rmtree(root / "ummanu" / "8-removed")
+                return docs
+
+            with mock.patch.object(data_module, "_task_artifact_docs", list_then_remove):
+                result = export_artifacts(data_dir, workspaces_root=data_dir / "workspaces")
+            inventory = json.loads((data_dir / "artifacts" / "inventory.json").read_text(encoding="utf-8"))
+
+        self.assertEqual([entry["relative_path"] for entry in inventory["artifacts"]], ["ummanu/7-kept/TASK.md"])
+        self.assertEqual(result.count, 1)
+
+    def test_task_docs_of_one_name_in_two_roots_are_both_copied(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            data_dir, orca = root / "ummanu-data", root / "orca"
+            for workspaces, text in ((data_dir / "workspaces", "current"), (orca, "legacy")):
+                (workspaces / "ummanu" / "7-card").mkdir(parents=True)
+                (workspaces / "ummanu" / "7-card" / "TASK.md").write_text(text, encoding="utf-8")
+
+            with mock.patch.object(data_module, "ORCA_WORKSPACES_ROOT", orca):
+                export_artifacts(data_dir)
+
+            artifacts_dir = data_dir / "artifacts"
+            inventory = json.loads((artifacts_dir / "inventory.json").read_text(encoding="utf-8"))
+            copied = {entry["path"]: (artifacts_dir / entry["copy_path"]).read_text(encoding="utf-8")
+                      for entry in inventory["artifacts"]}
+
+        self.assertEqual(copied, {
+            str(data_dir / "workspaces" / "ummanu" / "7-card" / "TASK.md"): "current",
+            str(orca / "ummanu" / "7-card" / "TASK.md"): "legacy",
+        })
+
     def test_export_all_passes_copy_transcripts_once(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             data_dir = Path(tmpdir) / "ummanu-data"
@@ -1548,7 +1705,7 @@ class ExportTests(unittest.TestCase):
             with (
                 mock.patch(
                     "ummanu.data.export_board",
-                    side_effect=lambda data_dir_arg, *, instance_dir: (
+                    side_effect=lambda data_dir_arg, *, instance_dir, snapshot: (
                         calls.append("board")
                         or data_module.DataExport(data_dir_arg / "board.json", 1, "board")
                     ),
@@ -1586,10 +1743,12 @@ class ExportTests(unittest.TestCase):
                     ),
                 ) as artifacts,
             ):
-                export_all(data_dir, instance_dir, copy_transcripts=True)
+                export_all(data_dir, instance_dir, copy_transcripts=True, snapshot=mock.sentinel.snapshot)
 
         self.assertEqual(calls, ["memory", "board", "runs", "transcripts", "artifacts"])
-        board.assert_called_once_with(data_dir, instance_dir=instance_dir)
+        board.assert_called_once_with(
+            data_dir, instance_dir=instance_dir, snapshot=mock.sentinel.snapshot
+        )
         transcripts.assert_called_once_with(data_dir, copy=True)
         artifacts.assert_called_once_with(data_dir)
         memory.assert_called_once_with(data_dir, instance_dir)

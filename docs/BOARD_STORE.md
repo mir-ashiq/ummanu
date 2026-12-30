@@ -1144,6 +1144,15 @@ instance remote, and recovery reads it back ([Recovery](RECOVERY.md#snapshot-rep
 Any failure rolls back all three. A Product/Issue create that was staged but not finished inside
 the transaction aborts the commit. Sprint operations take `pg_advisory_xact_lock(1600)` first (§4).
 
+File locks come before the transaction: the lock of a card (`dispatch/ownership.py`, `reference_lock`),
+of a Product or an Issue, then `BEGIN`, then the advisory locks. A claim holds the request-namespace
+lock to the commit, so a transaction that waited for a file lock would stop every board write, and
+PostgreSQL cannot see a deadlock that passes through a file. `sprint close` therefore locks its
+cards and the issues it closes first. A wait for a lock of `dispatch/ownership.py` (cards, Products and
+Issues, the cleanup journal) inside a transaction ends after `BOARD_LOCK_WAIT` (30 s) in
+`backend_unavailable`, and the transaction rolls back. Other file locks taken there have no limit: the
+reference allocation, the reservation index and the state repository (`state_repo_lock`).
+
 Effects outside the database (knowledge closeout commit, head launch) happen after commit and are
 recorded by their own committed events.
 
@@ -1435,7 +1444,10 @@ initial facts; released follow-ups retain their original request bytes.
 The service
 reads the native sprint at acceptance, under its existing submit lock. It selects
 comments after the maximum accepted position for that actual session and sprint
-from pending queue metadata and claimed feed metadata. Board order, including
+from pending queue metadata and claimed feed metadata. One input carries the newest of them, in
+excerpts of at most 1500 characters and together at most 64 KiB or a quarter of
+`po.context_budget_bytes`, whichever is less, but always the newest one. It names the numbers of the older ones it leaves out and
+the command that shows them; the accepted position passes those too. Board order, including
 same-time occurrences, defines the position; dates and prose are never cursors.
 The native sprint comment list is append-only in this delivery contract.
 

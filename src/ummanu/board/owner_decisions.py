@@ -14,7 +14,7 @@ from typing import Any
 
 FIELD = "sprint_owner_decisions"
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}\Z")
-_PROJECT = re.compile(r"[a-z][a-z0-9_-]*\Z")
+_PROJECT = re.compile(r"[a-z0-9][a-z0-9_-]*\Z")
 INPUT_FIELDS = frozenset({"id", "scope", "kind", "value", "quotation"})
 
 

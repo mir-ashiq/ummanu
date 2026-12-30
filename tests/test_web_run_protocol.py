@@ -36,6 +36,7 @@ from tests.fakes.dispatcher import dispatcher_seed
 from tests.fakes.tasks import SEED_COLUMN
 from tests.sql_backend_fixtures import card_store
 from tests.support.dead_pid import dead_pid
+from ummanu._fsutil import try_file_lock
 from ummanu.cli import main
 from ummanu.config import validate
 from ummanu.runtime.head.identity import publish_heartbeat
@@ -59,9 +60,11 @@ from ummanu.webproto import (
     ops as ops_module,
     run_events,
     run_state,
+    runs as runs_module,
     store_io,
     workspaces,
 )
+from ummanu.webproto.admission import admit
 from ummanu.webproto.agents import AGENT_STATES
 from ummanu.webproto.boundary import GUARDED, IMPLEMENTATION_FAILURES, ProtocolBoundary, operations
 from ummanu.webproto.errors import (
@@ -465,6 +468,41 @@ class IdempotencyTests(ProductRuntimeFixture):
             self.start(request_id="req-second")
         self.assertIn("unsettled product run", str(refused.exception))
         self.assertEqual(len(self.runtime.starts), 1)
+
+    def test_a_start_that_passed_the_gate_beside_another_is_refused_at_its_claim(self) -> None:
+        faster = iter(["req-faster"])
+
+        def beaten(ref, **sources):
+            admission = admit(ref, **sources)
+            for request_id in faster:
+                self.start(request_id=request_id)
+            return admission
+
+        with mock.patch("ummanu.webproto.ops.admit", beaten), self.assertRaises(OwnerConflict) as refused:
+            self.start(request_id="req-slower")
+
+        self.assertIn("unsettled product run", str(refused.exception))
+        self.assertEqual(len(self.runtime.starts), 1)
+        self.assertEqual(len(list((self.data_dir / "webproto" / "workspaces").iterdir())), 1)
+        # The refused request owns nothing, so it is admitted once the card is free.
+        self.assertIsNone(RunStore(self.data_dir).by_request("req-slower"))
+
+    def test_the_claim_asks_for_an_open_run_under_the_store_lock(self) -> None:
+        store = RunStore(self.data_dir)
+        locked: list[bool] = []
+
+        def admitted() -> None:
+            with try_file_lock(store.lock_path) as acquired:
+                locked.append(not acquired)
+
+        store.claim(
+            "req",
+            lambda run_id: ProductRun(
+                run_id=run_id, request_id="req", ref="r", project="p", role="worker", profile=WORKER_PROFILE
+            ),
+            admit=admitted,
+        )
+        self.assertEqual(locked, [True])
 
     def test_a_review_is_idempotent_on_its_own_request_id(self) -> None:
         worker = self._settled_worker()
@@ -927,6 +965,172 @@ class SettlingTests(ProductRuntimeFixture):
         self.assertEqual(self.runtime.stops, [(run_id, ops_module.STOP_DEADLINE)])
         self.assertEqual(settled["state"]["value"], "process_failed")
 
+    def _killed_starter(self) -> str:
+        """A start whose process dies at the patched step: the run keeps the phase it had reached."""
+        dead = mock.patch.object(
+            lifecycle_module.RunLifecycle, "_close", side_effect=RunStoreError("the starter is gone")
+        )
+        with dead, self.assertRaises(RuntimeUnavailable):
+            self.start(request_id="req-killed")
+        return RunStore(self.data_dir).by_request("req-killed").run_id
+
+    def _ends_at_its_deadline(self, run_id: str, phase: str) -> None:
+        store = RunStore(self.data_dir)
+        self.assertEqual(store.get(run_id).phase, phase)
+        self.clock += runs_module.DEFAULT_DEADLINE_SECONDS - 1.0
+        self.assertFalse(self.layer().run_state(run_id)["state"]["ended"])
+        self.assertEqual(store.get(run_id).phase, phase)
+        with self.assertRaises(OwnerConflict):
+            self.start(request_id="req-early")
+
+        self.clock += 1.0
+        state = self.layer().run_state(run_id)["state"]
+        self.assertTrue(state["ended"])
+        self.assertEqual(state["value"], "source_unavailable")
+        self.assertIn(ops_module.STOP_DEADLINE, state["reason"])
+        self.assertEqual(self.start(request_id="req-next")["state"]["value"], "running")
+
+    def test_a_run_whose_starter_died_before_the_workspace_ends_at_its_deadline(self) -> None:
+        with mock.patch.object(ops_module, "provision", side_effect=RuntimeUnavailable("killed")):
+            run_id = self._killed_starter()
+        self._ends_at_its_deadline(run_id, "claimed")
+        self.assertEqual(self.runtime.stops, [])
+
+    def test_a_run_whose_starter_died_before_the_spawn_ends_at_its_deadline(self) -> None:
+        with mock.patch.object(self.runtime, "start", side_effect=RuntimeUnavailable("killed")):
+            run_id = self._killed_starter()
+        self._ends_at_its_deadline(run_id, "raising")
+        self.assertEqual(self.runtime.stops, [])
+
+    def test_a_launch_left_half_way_is_stopped_before_its_run_is_over(self) -> None:
+        def half_launch(*_args: Any, run_id: str, **_options: Any) -> None:
+            (self.runtime.root / run_id / "scope-owner.json").write_text("{}", encoding="utf-8")
+            raise RuntimeUnavailable("killed")
+
+        with mock.patch.object(self.runtime, "start", side_effect=half_launch):
+            run_id = self._killed_starter()
+        self.clock += runs_module.DEFAULT_DEADLINE_SECONDS
+        receipts = [
+            StopReceipt(status=HEAD_ALIVE, run=None, reason="the scope still has a member"),
+            StopReceipt(status=HEAD_OK, run=None),
+        ]
+        with mock.patch.object(self.runtime, "stop", side_effect=receipts) as stop:
+            self.assertFalse(self.layer().run_state(run_id)["state"]["ended"])
+            with self.assertRaises(OwnerConflict):
+                self.start(request_id="req-early")
+            self.assertTrue(self.layer().run_state(run_id)["state"]["ended"])
+        self.assertEqual(stop.call_count, 2)
+
+    def test_a_starter_slower_than_the_deadline_raises_no_head(self) -> None:
+        real = ops_module.provision
+
+        def slow(*args: Any, **kwargs: Any) -> Any:
+            run_id = RunStore(self.data_dir).by_request("req-slow").run_id
+            self.clock += runs_module.DEFAULT_DEADLINE_SECONDS
+            self.assertTrue(self.layer().run_state(run_id)["state"]["ended"])
+            return real(*args, **kwargs)
+
+        with (
+            mock.patch.object(ops_module, "provision", side_effect=slow),
+            self.assertRaisesRegex(RuntimeUnavailable, "already ended"),
+        ):
+            self.start(request_id="req-slow")
+        self.assertEqual(self.runtime.starts, [])
+        self.assertTrue(RunStore(self.data_dir).by_request("req-slow").ended)
+
+    def test_a_starter_whose_run_ended_during_the_spawn_ends_its_own_head(self) -> None:
+        real = self.runtime.start
+
+        def late(*args: Any, run_id: str, **options: Any) -> Any:
+            self.clock += runs_module.DEFAULT_DEADLINE_SECONDS
+            self.assertTrue(self.layer().run_state(run_id)["state"]["ended"])
+            return real(*args, run_id=run_id, **options)
+
+        with (
+            mock.patch.object(self.runtime, "start", side_effect=late),
+            self.assertRaisesRegex(RuntimeUnavailable, "already ended"),
+        ):
+            self.start(request_id="req-slow")
+        run = RunStore(self.data_dir).by_request("req-slow")
+        self.assertTrue(run.ended)
+        self.assertEqual(self.runtime.stops, [(run.run_id, ops_module.STOP_BRING_UP_FAILED)])
+        self.assertEqual(self.runtime.deliveries, [], "the head of an ended run is given no task")
+        self.assertTrue(self.layer().run_state(run.run_id)["state"]["ended"])
+
+    def test_a_head_that_outlives_its_ended_run_holds_the_card_until_it_is_gone(self) -> None:
+        real = self.runtime.start
+
+        def late(*args: Any, run_id: str, **options: Any) -> Any:
+            self.clock += runs_module.DEFAULT_DEADLINE_SECONDS
+            self.layer().run_state(run_id)
+            return real(*args, run_id=run_id, **options)
+
+        alive = StopReceipt(status=HEAD_ALIVE, run=None, reason="the head outlived the stop")
+        with (
+            mock.patch.object(self.runtime, "start", side_effect=late),
+            mock.patch.object(self.runtime, "stop", return_value=alive),
+            self.assertRaises(RuntimeUnavailable),
+        ):
+            self.start(request_id="req-slow")
+        store = RunStore(self.data_dir)
+        run_id = store.by_request("req-slow").run_id
+        self.assertEqual(store.get(run_id).phase, UNRESOLVED)
+        with self.assertRaises(OwnerConflict):
+            self.start(request_id="req-early")
+
+        # The ending that was already published stays the ending.
+        state = self.layer().run_state(run_id)["state"]
+        self.assertTrue(state["ended"])
+        self.assertEqual(state["value"], "source_unavailable")
+
+    def test_a_reader_does_not_settle_a_run_that_moved_on_since_it_looked(self) -> None:
+        with mock.patch.object(ops_module, "provision", side_effect=RuntimeUnavailable("killed")):
+            run_id = self._killed_starter()
+        store = RunStore(self.data_dir)
+        claimed = store.get(run_id)
+        live = RunStore(self.data_dir).get(self._other_card_run())
+        store.save(claimed.with_head(live.head_run, phase=RAISED, head_raised=True))
+
+        lifecycle = self.layer()._lifecycle(self.data_dir, store)
+        after = lifecycle.advance(claimed, "settled", now=self.clock, reason=ops_module.STOP_DEADLINE)
+
+        self.assertFalse(after.ended)
+        self.assertEqual(store.get(run_id).phase, RAISED)
+
+        # Nor does it put that run in doubt when it finds the head it cannot address.
+        Path(claimed.run_dir).mkdir(parents=True, exist_ok=True)
+        publish_heartbeat(
+            claimed.pid_file, {"run_id": run_id, "role": "worker", "task": "card:ummanu-run-1"}
+        )
+        lifecycle.advance(claimed, "settled", now=self.clock, reason=ops_module.STOP_DEADLINE)
+        self.assertEqual(store.get(run_id).phase, RAISED)
+
+    def _other_card_run(self) -> str:
+        self._backlog_card("ummanu-run-2")
+        return self.start(request_id="req-other", ref="ummanu-run-2")["run"]["run_id"]
+
+    def test_a_claimed_run_with_a_head_on_disk_keeps_its_card(self) -> None:
+        with mock.patch.object(ops_module, "provision", side_effect=RuntimeUnavailable("killed")):
+            run_id = self._killed_starter()
+        publish_heartbeat(
+            RunStore(self.data_dir).get(run_id).pid_file,
+            {"run_id": run_id, "role": "worker", "task": "card:ummanu-run-1"},
+        )
+        self.clock += runs_module.DEFAULT_DEADLINE_SECONDS
+
+        self.assertFalse(self.layer().run_state(run_id)["state"]["ended"])
+        self.assertEqual(RunStore(self.data_dir).get(run_id).phase, UNRESOLVED)
+
+    def test_a_claimed_run_whose_head_is_gone_ends_at_its_deadline(self) -> None:
+        with mock.patch.object(ops_module, "provision", side_effect=RuntimeUnavailable("killed")):
+            run_id = self._killed_starter()
+        run = RunStore(self.data_dir).get(run_id)
+        publish_heartbeat(run.pid_file, {"run_id": run_id, "role": "worker", "task": "card:ummanu-run-1"})
+        self.runtime.end(run_id, exit_code=0, signal=None)
+        self.clock += runs_module.DEFAULT_DEADLINE_SECONDS
+
+        self.assertTrue(self.layer().run_state(run_id)["state"]["ended"])
+
     def test_a_settled_run_says_the_same_thing_forever(self) -> None:
         document = self.start()
         run_id = document["run"]["run_id"]
@@ -938,6 +1142,42 @@ class SettlingTests(ProductRuntimeFixture):
         again = self.layer().run_state(run_id)
         self.assertEqual(again["state"]["value"], first["state"]["value"])
         self.assertEqual(again["state"]["reason"], first["state"]["reason"])
+
+    def test_a_result_the_board_store_refuses_fails_no_read_of_the_card(self) -> None:
+        results = {
+            "a NUL character": b'{"summary": "a \\u0000 b"}',
+            "half of a surrogate pair": b'{"nested": [{"\\ud83d": 1}]}',
+            "a number that is not finite": b'{"cost": NaN}',
+            "not JSON": b"\xff",
+        }
+        for number, (reason, raw) in enumerate(results.items(), start=11):
+            with self.subTest(reason=reason):
+                ref = f"ummanu-run-{number}"
+                self._backlog_card(ref)
+                run = self.start(request_id=f"req-{number}", ref=ref)["run"]
+                Path(run["result_path"]).write_bytes(raw)
+                state = self.layer().run_state(run["run_id"])["state"]
+                self.assertEqual(state["value"], "finished")
+                self.assertIsNone(state["result"]["value"])
+                self.assertIn(reason, state["result"]["reason"])
+                review = self.layer().run_review(
+                    request_id=f"rev-{number}", profile=REVIEWER_PROFILE, worker_run_id=run["run_id"]
+                )
+                self.assertIn(reason, review["worker"]["state"]["result"]["reason"])
+                listed = [item["run"]["run_id"] for item in self.layer().run_list(ref)["items"]]
+                self.assertCountEqual(listed, [run["run_id"], review["review"]["run"]["run_id"]])
+
+    def test_a_refused_result_already_recorded_with_an_ending_is_read_again(self) -> None:
+        run = self.start()["run"]
+        Path(run["result_path"]).write_text('{"cost": NaN}', encoding="utf-8")
+        with (
+            mock.patch.object(run_state, "_refused_result", return_value=None),
+            self.assertRaises(RuntimeUnavailable),
+        ):
+            self.layer().run_state(run["run_id"])
+        document = self.layer().run_state(run["run_id"])
+        self.assertIn("not finite", document["state"]["result"]["reason"])
+        json.dumps(document, allow_nan=False)
 
     def test_an_unknown_run_is_a_typed_not_found(self) -> None:
         with self.assertRaises(RunNotFound):

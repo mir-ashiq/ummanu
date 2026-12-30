@@ -9,11 +9,19 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from ummanu import _proc, head_registry, state_repo
-from ummanu.checkpoint import DEFAULT_REMOTE
-from ummanu.head_health import PROBE_TTL_SECONDS, HeadHealth, HeadReadiness, run_probe
+from ummanu.checkpoint import published_remote, published_repository
+from ummanu.head_health import (
+    PROBE_TTL_SECONDS,
+    HeadHealth,
+    HeadReadiness,
+    model_limits_text,
+    run_probe,
+)
 from ummanu.infra.github_credential import (
+    GITHUB_HOST,
     CredentialError,
     CredentialReadiness,
     RemoteExecution,
@@ -22,7 +30,11 @@ from ummanu.infra.github_credential import (
 )
 from ummanu.runtime.paths import configured_product_root, env_value, legacy_name
 from ummanu.runtime.resource_probe import openrouter_env_file
-from ummanu.runtime.role_env import RUNTIME_ENV_FILE_ENVS
+from ummanu.runtime.role_env import (
+    RUNTIME_ENV_FILE_ENVS,
+    environment_is_bound,
+    installation_runtime_env_path,
+)
 from ummanu.secret_store import (
     MATERIALIZE_FILE,
     SecretStoreError,
@@ -52,7 +64,7 @@ def collect_recovery_inventory(
     projects = _project_git_consumers(report, instance_dir)
     consumers = _credential_consumers(instance_dir, resources, checkpoint, projects)
     paths = _path_rows(report)
-    bypasses = _git_bypasses(instance_dir, projects)
+    bypasses = _git_bypasses(instance_dir, report.data_dir, projects)
     store = store_health(instance_dir)
     if store.get("initialized"):
         materializations, materialization_error = _materialization_rows(
@@ -122,7 +134,9 @@ def _resource_rows(report, *, inspect_live: bool, now: float) -> tuple[list[dict
                 else None,
                 "state": readiness.status,
                 "observed_state": observed_state,
-                "reason": readiness.reason,
+                "reason": "; ".join(
+                    filter(None, (readiness.reason, model_limits_text(recorded.get(name), now)))
+                ),
                 "source": source,
                 "freshness": freshness,
                 "observed_at": _rfc3339(readiness.checked_at),
@@ -339,20 +353,6 @@ def _credential_consumers(
         if "reason" in credential and credential["reason"] is not None
         else "checkpoint credential has not been inspected"
     )
-    try:
-        if not (instance_dir / ".git").exists():
-            raise state_repo.StateRepoError(f"instance repo is unavailable: {instance_dir}")
-        remote = state_repo.git(
-            instance_dir,
-            ["config", "--get", f"remote.{DEFAULT_REMOTE}.url"],
-            label="inspect checkpoint remote",
-        ).strip()
-        if not remote:
-            raise state_repo.StateRepoError("checkpoint remote is unavailable")
-    except state_repo.StateRepoError:
-        if credential_state != "managed-ready":
-            credential_state = "unknown"
-            credential_reason = "checkpoint remote is unavailable, so credential applicability is unknown"
     rows.append(
         {
             "consumer": "checkpoint-github",
@@ -412,24 +412,15 @@ def _path_rows(report) -> list[dict[str, Any]]:
         if isinstance(source, dict) and source.get("product_root")
         else None
     )
-    bound_instance = os.environ.get("UMMANU_INSTANCE")
-    try:
-        environment_is_bound = bool(bound_instance) and Path(str(bound_instance)).expanduser().resolve(
-            strict=False
-        ) in {
-            instance_dir,
-            report.instance_path.expanduser().resolve(strict=False),
-        }
-    except OSError:
-        environment_is_bound = False
-    product_override = os.environ.get("UMMANU_REPO") if environment_is_bound else None
+    bound = environment_is_bound(instance_dir)
+    product_override = os.environ.get("UMMANU_REPO") if bound else None
     configured_product = (
         Path(product_override).expanduser().resolve(strict=False)
         if product_override
         else (pinned_product or configured_product_root().resolve(strict=False))
     )
     runtime_override = next(
-        (os.environ[name] for name in RUNTIME_ENV_FILE_ENVS if environment_is_bound and os.environ.get(name)),
+        (os.environ[name] for name in RUNTIME_ENV_FILE_ENVS if bound and os.environ.get(name)),
         None,
     )
     canonical_runtime = (instance_dir / "runtime.env").resolve(strict=False)
@@ -447,7 +438,7 @@ def _path_rows(report) -> list[dict[str, Any]]:
         _path_row(
             "data-plane",
             report.data_dir,
-            os.environ.get("UMMANU_DATA_DIR") if environment_is_bound else None,
+            os.environ.get("UMMANU_DATA_DIR") if bound else None,
             report.data_dir,
             "make UMMANU_DATA_DIR match instance.yaml or remove the override",
         ),
@@ -466,13 +457,13 @@ def _path_rows(report) -> list[dict[str, Any]]:
             "make UMMANU_REPO match the installed head-registry source pin",
         ),
     ]
-    workspaces_override = env_value("UMMANU_WORKSPACES_ROOT", nonempty=True) if environment_is_bound else None
+    workspaces_override = env_value("UMMANU_WORKSPACES_ROOT", nonempty=True) if bound else None
     workspaces = (
         Path(workspaces_override).expanduser() if workspaces_override else Path.home() / "orca" / "workspaces"
     )
     canonical_state = (workspaces / "ummanu" / "pipeline" / "state" / "pipeline").resolve(strict=False)
     state_env = "UMMANU_PIPELINE_STATE_DIR"
-    state_override = env_value(state_env, nonempty=True) if environment_is_bound else None
+    state_override = env_value(state_env, nonempty=True) if bound else None
     state_variable = next(
         (name for name in (state_env, legacy_name(state_env)) if os.environ.get(name)), state_env
     )
@@ -528,12 +519,13 @@ def _ambient_credential_action(projects: list[dict[str, Any]], subject: str) -> 
 GIT_BYPASS_KEY_PATTERN = r"^(url\..*\.insteadof|credential(\..*)?\.helper)$"
 
 
-def git_bypass_entries(show_origin_output: str) -> list[tuple[str, str, str]]:
-    """(origin, kind, value) per `git config --show-origin --get-regexp GIT_BYPASS_KEY_PATTERN` line.
+def git_bypass_entries(show_origin_output: str) -> list[tuple[str, str, str, str]]:
+    """(origin, kind, url, value) per `git config --show-origin --get-regexp GIT_BYPASS_KEY_PATTERN` line.
 
-    kind is `insteadOf` for a URL rewrite and `credential-helper` for a credential helper.
+    kind is `insteadOf` for a URL rewrite and `credential-helper` for a credential helper. url is the URL
+    in the key, "" for a helper of every host.
     """
-    entries: list[tuple[str, str, str]] = []
+    entries: list[tuple[str, str, str, str]] = []
     for line in show_origin_output.splitlines():
         origin, separator, setting = line.partition("\t")
         if not separator:
@@ -543,28 +535,28 @@ def git_bypass_entries(show_origin_output: str) -> list[tuple[str, str, str]]:
         kind = (
             "insteadOf" if lower.startswith("url.") and lower.endswith(".insteadof") else "credential-helper"
         )
-        entries.append((origin, kind, value))
+        url = key.partition(".")[2].rpartition(".")[0]
+        entries.append((origin, kind, url, value))
     return entries
 
 
-def _git_bypasses(instance_dir: Path, projects: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+def _git_bypasses(
+    instance_dir: Path, data_dir: Path | None, projects: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
+    """Git settings that change how the checkpoint's repository reaches its remote."""
     projects = projects or []
     rows: list[dict[str, Any]] = []
-    if not (instance_dir / ".git").exists():
+    published = published_repository(instance_dir, data_dir)
+    if published is None:
         return rows
     try:
-        remote = state_repo.git(
-            instance_dir,
-            ["config", "--get", f"remote.{DEFAULT_REMOTE}.url"],
-            label="inspect checkpoint remote",
-        ).strip()
-        if not remote:
-            return rows
+        remote = published_remote(published)
         transport = RemoteExecution(remote, "checkpoint", instance_dir=instance_dir).transport
     except state_repo.StateRepoError:
         return rows
-    # Ambient helpers and files matter once any inventoried consumer authenticates.
-    authenticated = transport != "local" or any(row.get("transport") != "local" for row in projects)
+    # Ambient helpers and files matter once any inventoried consumer authenticates over HTTP.
+    transports = {transport, *(str(row.get("transport")) for row in projects)} - {"local", "ssh"}
+    authenticated = bool(transports)
     # A local remote needs no authentication and adds no transport row. URL rewrites are still
     # inventoried below, because Git applies them before choosing the transport.
     if transport in {"ssh", "unmanaged", "https-unsupported"}:
@@ -584,16 +576,13 @@ def _git_bypasses(instance_dir: Path, projects: list[dict[str, Any]] | None = No
                 "git",
                 "-C",
                 str(instance_dir),
-                "config",
-                "--show-origin",
-                "--get-regexp",
-                GIT_BYPASS_KEY_PATTERN,
+                *published.args(["config", "--show-origin", "--get-regexp", GIT_BYPASS_KEY_PATTERN]),
             ],
             timeout=10,
         )
     except (OSError, subprocess.TimeoutExpired):
         result = None
-    for origin, kind, value in git_bypass_entries(
+    for origin, kind, url, value in git_bypass_entries(
         str(result.stdout) if result is not None and result.returncode == 0 else ""
     ):
         if kind == "insteadOf":
@@ -601,7 +590,10 @@ def _git_bypasses(instance_dir: Path, projects: list[dict[str, Any]] | None = No
                 continue
             reason = "an applicable Git URL rewrite can bypass the declared checkpoint transport"
         else:
-            if not authenticated:
+            # An empty value only clears the helpers before it.
+            if not authenticated or not value:
+                continue
+            if transports == {"github-https"} and _other_host(url):
                 continue
             reason = (
                 "ambient Git credential configuration exists; managed Ummanu GitHub operations disable it, "
@@ -614,7 +606,7 @@ def _git_bypasses(instance_dir: Path, projects: list[dict[str, Any]] | None = No
                 "state": "manual-only",
                 "supported": False,
                 "configuration_key": "url.*.insteadOf" if kind == "insteadOf" else "credential.*",
-                "configuration_scope": _git_configuration_scope(origin, instance_dir),
+                "configuration_scope": _git_configuration_scope(origin, published.config_file),
                 "reason": reason,
                 "supported_next_action": "remove the ambient Git bypass after confirming no unrelated repository needs it"
                 if kind == "insteadOf"
@@ -622,7 +614,7 @@ def _git_bypasses(instance_dir: Path, projects: list[dict[str, Any]] | None = No
             }
         )
     if not authenticated:
-        # Credential files cannot authenticate a local transport.
+        # Credential files cannot authenticate a local or SSH transport.
         return rows
     candidates = [Path.home() / ".git-credentials"]
     xdg = os.environ.get("XDG_CONFIG_HOME")
@@ -647,12 +639,22 @@ def _git_bypasses(instance_dir: Path, projects: list[dict[str, Any]] | None = No
     return rows
 
 
-def _git_configuration_scope(origin: str, instance_dir: Path) -> str:
+def _other_host(url: str) -> bool:
+    """Whether a credential setting for `url` can never apply to github.com."""
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        return False
+    # Git allows `*` in the host of the setting; such a pattern counts as applicable.
+    return host is not None and "*" not in host and host != GITHUB_HOST
+
+
+def _git_configuration_scope(origin: str, repository_config: Path) -> str:
     """Classify provenance without echoing a config path or credential-bearing command line."""
     if origin.startswith("file:"):
         try:
             configured = Path(origin.removeprefix("file:")).expanduser().resolve(strict=False)
-            local = (instance_dir / ".git" / "config").resolve(strict=False)
+            local = repository_config.resolve(strict=False)
         except OSError:
             return "file"
         return "repository" if configured == local else "ambient-file"
@@ -665,7 +667,9 @@ def _materialization_rows(
     """One row per target file: its presence and mode, and what materialize would change in it."""
     try:
         targets = materialize_reconciliation(
-            instance_dir, runtime_env=_runtime_env_target(instance_dir), compare_values=compare_values
+            instance_dir,
+            runtime_env=installation_runtime_env_path(instance_dir),
+            compare_values=compare_values,
         )
     except SecretStoreError as exc:
         return [], f"materialization targets are unavailable: {exc}"
@@ -711,23 +715,6 @@ def _materialization_rows(
             }
         )
     return rows, None
-
-
-def _runtime_env_target(instance_dir: Path) -> Path:
-    """The installation runtime.env, or the runtime-env override bound to this instance."""
-    bound = os.environ.get("UMMANU_INSTANCE")
-    try:
-        environment_is_bound = bool(bound) and Path(str(bound)).expanduser().resolve(strict=False) in {
-            instance_dir.resolve(strict=False),
-            (instance_dir / "instance.yaml").resolve(strict=False),
-        }
-    except OSError:
-        environment_is_bound = False
-    override = next(
-        (os.environ[name] for name in RUNTIME_ENV_FILE_ENVS if environment_is_bound and os.environ.get(name)),
-        None,
-    )
-    return Path(override).expanduser() if override else instance_dir / "runtime.env"
 
 
 def _credential_file_rows(

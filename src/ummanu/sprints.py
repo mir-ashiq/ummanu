@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ummanu.board import e2e_budget as sprint_e2e, owner_decisions, sprint_dod
+from ummanu.board.audit_contract import require_claim
 from ummanu.board.backend import (
     BOARD_STORE_KIND,
     BoardIdentityError,
@@ -40,11 +41,12 @@ from ummanu.board.sprint_protocol.fields import (
 from ummanu.board.sprint_protocol.lifecycle import SprintLifecycleMixin
 from ummanu.board.sprint_protocol.reservations import (
     active_sprint_projects as active_sprint_projects,
+    publish_sprint_reservations,
     refresh_active_sprint_projects as refresh_active_sprint_projects,
     require_active_sprint_projects as require_active_sprint_projects,
     sprint_admission_lock,
     sprint_guard_index_initialized as sprint_guard_index_initialized,
-    update_active_sprint_projects,
+    update_active_sprint_projects as update_active_sprint_projects,
 )
 from ummanu.board.sprint_protocol.settings import SprintSettingsMixin
 from ummanu.board.sprint_protocol.shared import (
@@ -1250,7 +1252,7 @@ class SprintWriter(SprintSettingsMixin, SprintDodMixin, SprintBudgetMixin, Sprin
             event["backend"]["revision"] = "updated_at:" + (sprint.updated_at or "unknown")
             self.transactions.save(document)
             self.transactions.complete(document)
-            update_active_sprint_projects(self.data_dir, sprint.admission())
+            publish_sprint_reservations(self.client, self.data_dir, self.reader, sprint.admission())
             return SprintMutationReceipt(SPRINT_CREATED, str(event["event_id"])).to_document(sprint_document)
         except TaskError:
             raise
@@ -1534,7 +1536,7 @@ class SprintWriter(SprintSettingsMixin, SprintDodMixin, SprintBudgetMixin, Sprin
 
         store = ProductIssueStore(self.client, data_dir=self.data_dir, instance=self.instance)
         try:
-            store.show_product(product)
+            store.require_active_product(product)
         except TaskError as exc:
             if exc.code != "not_found":
                 raise
@@ -1711,7 +1713,10 @@ class SprintWriter(SprintSettingsMixin, SprintDodMixin, SprintBudgetMixin, Sprin
             )
 
         payload = {"task": task_reference} if change == "set" else {"task": task_reference, "change": change}
-        return self._write("current_task_set", role, actor, reference, request_id, payload, mutation)
+        identity = {"task": task_reference, "change": payload.get("change")}
+        return self._write(
+            "current_task_set", role, actor, reference, request_id, payload, mutation, identity=identity
+        )
 
     def allow_production(
         self,
@@ -1973,6 +1978,7 @@ class SprintWriter(SprintSettingsMixin, SprintDodMixin, SprintBudgetMixin, Sprin
             request_id,
             payload,
             mutation,
+            identity=payload if stand_intent is not None else {"run": run_id, "card": card},
         )
 
     def raise_e2e_budget(
@@ -2186,10 +2192,19 @@ class SprintWriter(SprintSettingsMixin, SprintDodMixin, SprintBudgetMixin, Sprin
         request_id: str | None,
         payload: dict[str, Any],
         mutation: Callable[[SprintWriteSnapshot], Any],
+        *,
+        identity: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        """Write once per request id; a repeat with another kind, sprint or `identity` is refused.
+
+        `identity` defaults to `payload`. A write whose payload holds facts a retry cannot recompute names
+        only what its caller asked.
+        """
         request_id = request_id or str(uuid.uuid4())
+        identity = payload if identity is None else identity
         committed = self.audit.committed_event(request_id)
         if committed is not None:
+            require_claim(committed, kind=kind, reference=reference, identity=identity)
             return self._committed(kind, committed)
         pending = self.audit.pending_event(request_id)
         if pending is not None:
@@ -2199,6 +2214,7 @@ class SprintWriter(SprintSettingsMixin, SprintDodMixin, SprintBudgetMixin, Sprin
                     "request id belongs to a typed Sprint lifecycle occurrence; retry its protocol recovery",
                     2,
                 )
+            require_claim(pending, kind=kind, reference=reference, identity=identity)
             return self._pending(kind, pending)
         sprint_document = self.reader.show(reference)
         sprint = SprintWriteSnapshot.from_document(sprint_document, thresholds=self.thresholds)
@@ -2232,7 +2248,7 @@ class SprintWriter(SprintSettingsMixin, SprintDodMixin, SprintBudgetMixin, Sprin
         request_id = str(event["request_id"])
         self.audit.stage(request_id, event)
         event_id = self.audit.append(request_id, event)
-        update_active_sprint_projects(self.data_dir, sprint.admission())
+        publish_sprint_reservations(self.client, self.data_dir, self.reader, sprint.admission())
         return SprintMutationReceipt(kind, event_id).to_document(sprint_document)
 
     def _committed(self, kind: str, event: dict[str, Any]) -> dict[str, Any]:
@@ -2249,7 +2265,7 @@ class SprintWriter(SprintSettingsMixin, SprintDodMixin, SprintBudgetMixin, Sprin
         event["backend"]["revision"] = "updated_at:" + (sprint.updated_at or "unknown")
         self.audit.stage(str(event["request_id"]), event)
         event_id = self.audit.append(str(event["request_id"]), event)
-        update_active_sprint_projects(self.data_dir, sprint.admission())
+        publish_sprint_reservations(self.client, self.data_dir, self.reader, sprint.admission())
         return SprintMutationReceipt(kind, event_id).to_document(sprint_document)
 
     def _event(

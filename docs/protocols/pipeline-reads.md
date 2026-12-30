@@ -45,6 +45,8 @@ in its tooltip. Native `task show` retains its card fields and committed `head_c
 and transport errors. Review is labelled Review, never CI waiting. `green` requires the record's
 `gate_state` plus a valid executed `gate_attestation`; a recorded review commit must match it.
 That receipt describes only its `validated_sha`, not an inspected checkout or a new admission.
+A card with an unresolved Post-merge CI watch shows `pending` with the watch's latest
+`last_state` in `ci.reason` when available, even after the dispatcher retires the attempt.
 Pending/waiting has `sha: null`: a published ref is not a round-bound pending candidate identity.
 Non-code cards have `not_applicable` and keep their own board stage.
 
@@ -272,7 +274,8 @@ reference is final, and an empty reference leaves the outcome unknown. Reads pre
 A head receives `UMMANU_RUN_RESULT` (the only place a result may appear), `UMMANU_RUN_ID`,
 `UMMANU_RUN_ROLE`, `UMMANU_RUN_REF` and `UMMANU_RUN_WORKSPACE`. A `run_state` that finds the
 result file ends the head holding it. A run that publishes nothing is ended at its deadline
-(`--deadline-seconds`, default one hour).
+(`--deadline-seconds`, default one hour), whatever its phase: a run whose starter was killed before the
+head was up ends there too, after any head it left has been stopped.
 
 ### One owner of a card
 
@@ -288,7 +291,8 @@ or spawned. Order:
 5. the dispatcher's durable production state holds no record for the card; an unreadable state file
    refuses too;
 6. this layer holds no run for the card that is not over (decided by `ended` only). A run whose cleanup
-   could not be confirmed is not over.
+   could not be confirmed is not over. This is asked again under the run store's lock as the request id
+   is claimed, so of two simultaneous starts only one raises a head.
 
 Refusals in 3–6 are `owner_conflict`. The dispatcher state is read, never written.
 
@@ -322,7 +326,9 @@ whether the run is over and is never derived from the value.
 A settled run is over whatever value it carries.
 
 Evidence is the launch-identity heartbeat, the supervisor journal and the result file; a window or
-terminal screen is never evidence. The first observation of an ended run settles it, recording state,
+terminal screen is never evidence. A result file that is not JSON, or that holds a value PostgreSQL's
+`jsonb` refuses (a NUL character, half of a surrogate pair, a number that is not finite), counts as
+published: `state.result.value` is null and `state.result.reason` says why. The first observation of an ended run settles it, recording state,
 reason, exit status and result together, and a settled run answers the same forever, even after its run
 directory is swept. A failed bring-up settles `process_failed` with its named cause.
 
@@ -680,7 +686,7 @@ and the sprint page draws it as "Waiting on", each entry linking its card and an
 | `blocked` | the production state | the current card stands in an active column with no worker the dispatcher can name |
 | `waiting` | the production state | the dispatcher holds no record for a card in an active column |
 | `working` | the production state | the dispatcher's record for the current card, and the state it is in |
-| `waiting` | the production state | the current card is merged and the dispatcher still watches its post-merge CI |
+| `waiting` | the production state | the current card is merged and the dispatcher still watches its post-merge CI, with the watch’s `last_state` when available |
 | `waiting` | the journal | the current card stands in Post-merge CI and the release merge its last transition records has a committed `red`, `absent` or `timeout` result: it waits for a manual disposition (`task dispose-post-merge`) |
 | `waiting` | the Pipeline listing | the current card stands in Post-merge CI with no such result: it waits for its exact green merge CI |
 | `unknown` | the production state | the card is in an active column and the production state could not be read — the reason still names the column, because that much *was* established |
@@ -730,7 +736,8 @@ source nobody could read. The journal is walked once for the whole document, as 
 
 **`head_profiles`** is `{observer, worker, reviewer}`, each `{profile, via, registered, label, adapter,
 model, effort}` joined against the installed head registry, so a page never joins a sprint against the
-registry itself. The observer's profile is the head its dispatcher record names (`via: launched`), else
+registry itself. The observer's profile is the head its dispatcher record runs (`via: launched`): the
+fallback head when the dispatcher launched one, as in `observer.launch.record.head`. Without a record it is
 the row's declaration (`declared`; `none` for a sprint without one, `undeclared` when the row names no
 profile). A worker or reviewer is the row's executor pin (`pinned`); an unpinned role has no profile and
 `via: unset` (or `malformed`), because the dispatcher then chooses per card and that choice belongs to the
@@ -784,7 +791,7 @@ The writer's `TaskError` codes are mapped once, in `ummanu.webproto.sprint_ops`;
 | --- | --- | --- | --- |
 | `validation`, `role_forbidden` | `ValidationRefused` | `validation` | a closed or foreign issue, an unregistered project, an unknown observer or executor profile, a missing request id, a repeat over different inputs |
 | `not_found` | `TaskNotFound` | `not_found` | the board holds no such product, issue or sprint |
-| `sprint_conflict`, `resource_conflict`, `closed`, `live_work`, `close_plan_forbidden`, `close_conflict` | `OwnerConflict` | `owner_conflict` | an open sprint already reserves one of these projects, this installation is at its open-sprint limit, the sprint a resume or a current task names has ended (a comment on it is accepted, not refused), or a close would dispose of a card with live dispatcher work (`live_work`), needs a move or an early close its role may not make (`close_plan_forbidden`), or met a conflicting change (`close_conflict`) |
+| `sprint_conflict`, `resource_conflict`, `closed`, `live_work`, `close_plan_forbidden`, `close_conflict` | `OwnerConflict` | `owner_conflict` | an open sprint already reserves one of these projects, this installation is at its open-sprint limit, the sprint a resume or a current task names has ended (a comment on it is accepted, not refused), a close names a sprint that is already closed, or a close would dispose of a card with live dispatcher work (`live_work`), needs a move or an early close its role may not make (`close_plan_forbidden`), or met a conflicting change (`close_conflict`) |
 | `audit_pending` | `OperationPending` | `backend_unavailable` | the create, the comment or the close is part-done and repairable with the same request id (above); a repeated close continues the same terminal phase and writes no second closeout; the `data` action names which operation |
 | `backend_error`, anything else | `RuntimeUnavailable` | `backend_unavailable` | a durable source of this installation refused |
 

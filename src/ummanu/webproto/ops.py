@@ -32,7 +32,7 @@ from ummanu.runtime.local_pty_head import JOURNAL_NAME
 from ummanu.runtime.prompt_document import worker_style
 from ummanu.tasks import task_audit_for
 from ummanu.webproto import run_events, run_state as run_state_reads, sources
-from ummanu.webproto.admission import Admission, admit
+from ummanu.webproto.admission import Admission, admit, refuse_open_run
 from ummanu.webproto.errors import (
     OwnerConflict,
     ReadError,
@@ -510,7 +510,13 @@ class OperationLayer(InstallationLayer):
             )
 
         try:
-            return store.claim(request_id, build, operation=operation, fingerprint=fingerprint)
+            return store.claim(
+                request_id,
+                build,
+                admit=lambda: refuse_open_run(ref, tuple(store.for_ref(ref))),
+                operation=operation,
+                fingerprint=fingerprint,
+            )
         except RequestMismatch as exc:
             raise ValidationRefused(str(exc)) from None
         except RunStoreError as exc:
@@ -531,9 +537,11 @@ class OperationLayer(InstallationLayer):
 
         * settled: never closed again;
         * unresolved: closed on every read (the stop is retried until the ending is confirmed);
-        * running: closed when its result is in or its deadline passes;
-        * otherwise: closed only when `state["ended"]`, never by the outcome value, which can read
-          `source_unavailable` both for a gone head and for an unreadable launch identity.
+        * running: closed when its result is in;
+        * over by `state["ended"]`: closed, never by the outcome value, which can read
+          `source_unavailable` both for a gone head and for an unreadable launch identity;
+        * any other: closed when its deadline passes. That includes a run whose starter was killed
+          before its head was up, which nothing else would ever end.
 
         The deadline is the earlier of the run's own and this caller's, so it can only shorten.
         """
@@ -541,14 +549,12 @@ class OperationLayer(InstallationLayer):
             return ""
         if run.unresolved:
             return STOP_ENDED
-        if state["value"] == "running":
-            if state["result"]["present"]:
-                return STOP_RESULT_IN
-            deadlines = [
-                moment for moment in (run.deadline_at, run.started_at + self.deadline_seconds) if moment
-            ]
-            return STOP_DEADLINE if deadlines and now >= min(deadlines) else ""
-        return STOP_ENDED if state["ended"] else ""
+        if state["ended"]:
+            return STOP_ENDED
+        if state["value"] == "running" and state["result"]["present"]:
+            return STOP_RESULT_IN
+        deadlines = [moment for moment in (run.deadline_at, run.started_at + self.deadline_seconds) if moment]
+        return STOP_DEADLINE if deadlines and now >= min(deadlines) else ""
 
     def _worker_run(self, store: RunStore, *, ref: str, worker_run_id: str) -> ProductRun:
         if worker_run_id:
@@ -683,6 +689,8 @@ def _run_json(run: ProductRun) -> dict[str, Any]:
     payload["started_at"] = sources.isoformat(run.started_at) if run.started_at else None
     payload["deadline_at"] = sources.isoformat(run.deadline_at) if run.deadline_at else None
     payload["settled_at"] = sources.isoformat(run.settled_at) if run.settled_at else None
+    if run.settled_result:
+        payload["settled_result"] = run_state_reads.settled_result(run)
     return payload
 
 

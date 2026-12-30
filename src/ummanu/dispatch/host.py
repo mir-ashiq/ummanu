@@ -38,7 +38,7 @@ from ummanu.dispatch.git_workspace import (
     _resolved as _resolved_path,
     orca_workspaces_root,
 )
-from ummanu.dispatch.github_ci import rerun_failed_ci as _rerun_failed_ci
+from ummanu.dispatch.github_ci import backend_answered, rerun_failed_ci as _rerun_failed_ci
 from ummanu.dispatch.head_vitality_episode import VitalityVerdict as VitalityVerdict
 from ummanu.dispatch.heartbeat import heartbeat_identity
 from ummanu.dispatch.helpers import (
@@ -103,6 +103,7 @@ from ummanu.dispatch.types import (
     HostError,
     LegacyDispatcherRecord,
     MergeLanding,
+    MergeNotLanded,
     ProjectGitAccessError,
     ReleaseLandedError,
     ReviewLaunch,
@@ -182,10 +183,6 @@ def _blocked_actions_and_their_infrastructure_twins(*actions: str) -> tuple[str,
         seen.setdefault(action, None)
         seen.setdefault(_infrastructure_action(action), None)
     return tuple(seen)
-
-
-_SERVER_ERROR_RE = re.compile(r"\bHTTP 5\d\d\b")
-"""A backend that failed to answer `gh`, which leaves the effect of the request unknown."""
 
 
 class _GitUnanswered(Exception):
@@ -449,9 +446,12 @@ class CommandHostRuntime(ObserverHostMixin, WorkspaceEnvironmentMixin, HeadLifec
             self._validate_resumable_workspace(task, workspace)
             if self.mode != "noop":
                 base_sync = self._sync_worker_base(Path(workspace), base, project=project)
-            missing_environment = not self._workspace_environment_ready(workspace)
+            setup_complete = (
+                self._workspace_environment_ready(workspace)
+                and self._workspace_setup_ready_file(workspace).is_file()
+            )
             self._prepare_workspace_environment(workspace, project=project)
-            if missing_environment:
+            if not setup_complete:
                 self._run_setup(project, workspace)
         else:
             if require_existing_workspace:
@@ -522,6 +522,7 @@ class CommandHostRuntime(ObserverHostMixin, WorkspaceEnvironmentMixin, HeadLifec
         elif not workspace.is_dir():
             # The checkout this rework continues in is gone: the card's own bring-up contract, not the host's.
             raise HostError("rework workspace is missing", bring_up_cause=CAUSE_WORKSPACE_CONTRACT)
+        self._validate_resumable_workspace(task, str(workspace))
         self._prepare_workspace_environment(str(workspace), project=str(task["project"]))
         self._require_workspace_environment(str(workspace))
         base = self.catalog.integration_base(task["project"], task.get("workspace", {}).get("base_branch"))
@@ -1222,8 +1223,15 @@ class CommandHostRuntime(ObserverHostMixin, WorkspaceEnvironmentMixin, HeadLifec
 
         None when nothing was merged: a noop host, no workspace, or automerge off.
         """
-        with tick_stage("release_runtime"):
-            self._require_production_runtime("release-before")
+        try:
+            with tick_stage("release_runtime"):
+                self._require_production_runtime("release-before")
+        except HostError as exc:
+            # The merge an earlier tick asked for may have landed, which the refusal does not undo.
+            landed = self._landed_release(task, record) if record.release_merge_intent else None
+            if landed is None:
+                raise
+            raise ReleaseLandedError(str(exc), landed) from exc
         if self.mode == "noop" or not record.workspace:
             return None
         self._decide_workspace_environment_ownership(record.workspace)
@@ -1243,27 +1251,35 @@ class CommandHostRuntime(ObserverHostMixin, WorkspaceEnvironmentMixin, HeadLifec
             return landing
         repo = Path(str(self.catalog.binding(task["project"])["repo"])).expanduser()
         # Push to the card's own integration base, never a hard-coded `main`: the increment was validated
-        # against that base only. A non-fast-forward push is rejected, never forced. Fast-forwarding the
-        # checkout then is how a merged self-modification reaches the next tick.
+        # against that base only. A non-fast-forward push is rejected, never forced.
         project = task["project"]
         landing = MergeLanding(sha=sha, base=base, path="push", ci=ci, branch=branch)
         with tick_stage("release_merge"):
-            self._remote_git_checked(
-                project, record.workspace, ["push", "origin", f"{sha}:refs/heads/{base}"], "merge push"
-            )
+            if not self._asked_push_landed(record, project, base, sha):
+                self.commit_release_merge_intent(record, sha)
+                try:
+                    self._remote_git_checked(
+                        project,
+                        record.workspace,
+                        ["push", "origin", f"{sha}:refs/heads/{base}"],
+                        "merge push",
+                    )
+                except ProjectGitAccessError:
+                    # The remote refused the credential, so nothing landed.
+                    raise
+                except HostError:
+                    if not self._asked_push_landed(record, project, base, sha):
+                        raise
         try:
-            with tick_stage("release_refresh"):
-                self._remote_git_checked(project, repo, ["fetch", "origin", base], "post-merge fetch")
-                self._advance_checkout(repo, f"origin/{base}")
+            self._refresh_checkout(project, repo)
         except ProductionActivationRefused as exc:
             # The push landed; only the production activation was refused.
             exc.landing = landing
             raise
-        except HostError:
-            # The push already landed. Only the production checkout's refresh activates the merged
-            # code, so only its failure stays a release failure for the next tick to replay.
+        except HostError as exc:
+            # Only the production checkout's refresh activates merged code, so only its failure is reported.
             if self._is_production_checkout(repo):
-                raise
+                raise ReleaseLandedError(str(exc), landing) from exc
         self._require_runtime_after(landing)
         return landing
 
@@ -1288,6 +1304,16 @@ class CommandHostRuntime(ObserverHostMixin, WorkspaceEnvironmentMixin, HeadLifec
         if not _is_exact_sha(sha):
             raise HostError(f"nothing was merged: the release names no exact commit ({sha!r})")
         return sha
+
+    def _refresh_checkout(self, project: str, repo: Path) -> None:
+        """Fast-forward a project's own checkout to its default branch, whatever base the merge landed on.
+
+        This is how a merged self-modification reaches the next tick.
+        """
+        branch = self.catalog.project_default_branch(project)
+        with tick_stage("release_refresh"):
+            self._remote_git_checked(project, repo, ["fetch", "origin", branch], "post-merge fetch")
+            self._advance_checkout(repo, f"origin/{branch}")
 
     def _advance_checkout(self, repo: Path, ref: str) -> None:
         """Fast-forward a project checkout to `ref` after a merge."""
@@ -1327,10 +1353,11 @@ class CommandHostRuntime(ObserverHostMixin, WorkspaceEnvironmentMixin, HeadLifec
         """Refuse the merge unless the open pull request for `branch` targets `base`.
 
         A draft pull request is marked ready: the pipeline owns it, and GitHub refuses to merge a draft.
+        GateTransportError when GitHub gave no answer.
         """
         workspace = Path(record.workspace)
-        completed = self._run(
-            ["gh", "pr", "view", branch, "--json", "baseRefName,isDraft"], "merge pr base", cwd=workspace
+        completed = self._run_merge_step(
+            ["gh", "pr", "view", branch, "--json", "baseRefName,isDraft"], "merge pr base", workspace
         )
         try:
             view = json.loads(completed.stdout or "")
@@ -1345,18 +1372,66 @@ class CommandHostRuntime(ObserverHostMixin, WorkspaceEnvironmentMixin, HeadLifec
                 f"integration base {base!r}; nothing was merged"
             )
         if draft:
-            self._run(["gh", "pr", "ready", branch], "merge pr ready", cwd=workspace)
+            self._run_merge_step(["gh", "pr", "ready", branch], "merge pr ready", workspace)
+
+    def _run_merge_step(self, args: list[str], label: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+        """`_run`, with GateTransportError when GitHub gave no answer to a failed command."""
+        try:
+            return self._run(args, label, cwd=cwd)
+        except HostError as exc:
+            if backend_answered(str(exc), args):
+                raise
+            raise GateTransportError(str(exc)) from exc
 
     def release_landed(self, task: dict[str, Any], record: DispatcherRecord) -> bool:
-        """Whether the merge an earlier tick asked GitHub for has landed.
+        """Whether the merge an earlier tick asked the remote for has landed.
 
-        GateTransportError when GitHub does not say.
+        MergeNotLanded while GitHub has accepted it only, GateTransportError when the remote does not say.
         """
+        return self._landed_release(task, record) is not None
+
+    def _landed_release(self, task: dict[str, Any], record: DispatcherRecord) -> MergeLanding | None:
+        """What an earlier tick's merge landed, None when it landed nothing; raises as `release_landed`."""
         sha = self._release_commit(record)
+        base = self.catalog.integration_base(task["project"], task.get("workspace", {}).get("base_branch"))
+        branch = _legacy_worker_branch(task["ref"])
+        ci = _validation_ci(self, task)
+        if ci != "github":
+            landed = self._asked_push_landed(record, task["project"], base, sha)
+            return MergeLanding(sha=sha, base=base, path="push", ci=ci, branch=branch) if landed else None
+        commit = self._asked_pr_commit(record, branch, base, sha)
+        return None if commit is None else self._pr_landing(record, branch, base, commit)
+
+    def _asked_push_landed(self, record: DispatcherRecord, project: str, base: str, sha: str) -> bool:
+        """Whether the base holds `sha`, once a release has asked to push it there.
+
+        GateTransportError when the remote does not say.
+        """
         if record.release_merge_intent.get("sha") != sha:
             return False
-        base = self.catalog.integration_base(task["project"], task.get("workspace", {}).get("base_branch"))
-        return self._merged_pr_commit(record, _legacy_worker_branch(task["ref"]), base, sha) is not None
+        ancestry = ["git", "-C", record.workspace, "merge-base", "--is-ancestor", sha, f"origin/{base}"]
+        try:
+            self._remote_git_checked(
+                project, record.workspace, ["fetch", "origin", base], "merge push landed"
+            )
+            completed = self.run_capture(ancestry, "merge push landed")
+        except HostError as exc:
+            raise GateTransportError(f"the remote did not say whether {sha[:12]} landed: {exc}") from exc
+        if completed.returncode not in (0, 1):
+            raise GateTransportError(f"git did not say whether {sha[:12]} landed: {completed.stderr.strip()}")
+        return completed.returncode == 0
+
+    def _asked_pr_commit(self, record: DispatcherRecord, branch: str, base: str, sha: str) -> str | None:
+        """`_merged_pr_commit` of a merge a release has asked for, None when it asked for none.
+
+        MergeNotLanded once GitHub accepted the merge command without merging yet.
+        """
+        if record.release_merge_intent.get("sha") != sha:
+            return None
+        landed = self._merged_pr_commit(record, branch, base, sha)
+        if landed is None and "accepted_at" in record.release_merge_intent:
+            raise MergeNotLanded(f"GitHub accepted the merge of {branch!r} but has not merged {sha[:12]}")
+        return landed
 
     def _merged_pr_commit(self, record: DispatcherRecord, branch: str, base: str, sha: str) -> str | None:
         """The merge commit of the pull request that merged exactly `sha` into `base`.
@@ -1388,28 +1463,28 @@ class CommandHostRuntime(ObserverHostMixin, WorkspaceEnvironmentMixin, HeadLifec
     def _land_pr(self, record: DispatcherRecord, branch: str, base: str, sha: str) -> str:
         """Merge the pull request at `sha`, or find that merge already done; its commit, "" when unread.
 
-        GateTransportError when GitHub did not say whether the merge landed.
+        GateTransportError when GitHub did not say whether the merge landed, MergeNotLanded when it only
+        accepted the command: with a merge queue `gh pr merge` succeeds before anything is merged.
         """
-        if record.release_merge_intent.get("sha") == sha:
-            landed = self._merged_pr_commit(record, branch, base, sha)
-            if landed is not None:
-                return landed
-        self._prepare_pr_merge(record, branch, base)
+        landed = self._asked_pr_commit(record, branch, base, sha)
+        if landed is not None:
+            return landed
+        # Before the first question too, so that the attempts of an unanswered one are counted.
         self.commit_release_merge_intent(record, sha)
+        self._prepare_pr_merge(record, branch, base)
         try:
-            self._run(
+            self._run_merge_step(
                 ["gh", "pr", "merge", branch, "--merge", "--match-head-commit", sha],
                 "merge pr",
-                cwd=Path(record.workspace),
+                Path(record.workspace),
             )
-        except HostError as exc:
+        except HostError:
             landed = self._merged_pr_commit(record, branch, base, sha)
-            if landed is None and (isinstance(exc, HostCommandTimeout) or _SERVER_ERROR_RE.search(str(exc))):
-                raise GateTransportError(str(exc)) from exc
             if landed is None:
                 raise
             return landed
-        return ""
+        self.commit_release_merge_accepted(record)
+        return self._asked_pr_commit(record, branch, base, sha) or ""
 
     def _merge_github_pr(
         self, task: dict[str, Any], record: DispatcherRecord, branch: str, base: str, sha: str
@@ -1421,16 +1496,10 @@ class CommandHostRuntime(ObserverHostMixin, WorkspaceEnvironmentMixin, HeadLifec
         with tick_stage("release_merge"):
             merged = self._land_pr(record, branch, base, sha)
         repo = Path(str(self.catalog.binding(task["project"])["repo"])).expanduser()
-        default_branch = self.catalog.project_default_branch(task["project"])
         # The merge is irreversible and the refresh only serves future worktree bases: never report a merged
         # card as failed because a preserved local commit made ff-only impossible.
         try:
-            refresh_branch = base if base == default_branch else default_branch
-            with tick_stage("release_refresh"):
-                self._remote_git_checked(
-                    task["project"], repo, ["fetch", "origin", refresh_branch], "post-merge fetch"
-                )
-                self._advance_checkout(repo, f"origin/{refresh_branch}")
+            self._refresh_checkout(task["project"], repo)
         except ProductionActivationRefused as exc:
             # The pull request is merged; only the production activation was refused.
             exc.landing = self._pr_landing(record, branch, base, merged)
@@ -2445,7 +2514,7 @@ class CommandHostRuntime(ObserverHostMixin, WorkspaceEnvironmentMixin, HeadLifec
             completed = _run_bounded(args, cwd)
         except subprocess.TimeoutExpired as exc:
             raise HostCommandTimeout(f"{label} failed: {exc}", seconds=exc.timeout) from None
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             raise HostError(f"{label} failed: {exc}") from None
         if completed.returncode != 0:
             text = (completed.stderr or completed.stdout or "").strip()
@@ -2471,7 +2540,7 @@ class CommandHostRuntime(ObserverHostMixin, WorkspaceEnvironmentMixin, HeadLifec
             return _run_bounded(args, cwd, extra_env, timeout)
         except subprocess.TimeoutExpired as exc:
             raise HostCommandTimeout(f"{label} failed: {exc}", seconds=exc.timeout) from None
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             raise HostError(f"{label} failed: {exc}") from None
 
 
@@ -2487,7 +2556,9 @@ def _run_bounded(
     """Run one host child to completion; a timeout ends its whole process group, not just the leader."""
     env = {**os.environ, **extra_env} if extra_env else None
     bound = HOST_COMMAND_TIMEOUT_SECONDS if timeout is None else timeout
-    return _proc.run_isolated(args, cwd=cwd, env=env, timeout=bound)
+    # Project shell output is a log. Git output can carry paths that must survive decoding exactly.
+    errors = "replace" if args[:2] == ["bash", "-lc"] else "strict"
+    return _proc.run_isolated(args, cwd=cwd, env=env, timeout=bound, errors=errors)
 
 
 def _continuation_note(generation: int = 0, decision: str = "") -> str:

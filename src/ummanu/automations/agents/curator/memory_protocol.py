@@ -8,9 +8,10 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from ummanu.memory.canon import text_digest
 from ummanu.runtime.paths import configured_product_root, default_instance_path
 from ummanu.runtime.state import AgentState
 
@@ -54,22 +55,20 @@ def write_fact(
     runner = runner or subprocess.run
     state_path = _state_path(state, request.scope, request.slug)
     saved = _read_json(state_path)
-    if saved is None:
+    digest = _request_digest(request)
+    if saved is None or digest is None or saved.get("request_digest") != digest:
         proposal = _run_memory_json(runner, _propose_args(request), request)
-        _write_json(
-            state_path,
-            {
-                "propose_id": proposal["propose_id"],
-                "actor": request.actor,
-                "scope": request.scope,
-                "slug": request.slug,
-                "fact": proposal.get("fact"),
-                "source": proposal.get("source"),
-            },
-        )
-        propose_id = str(proposal["propose_id"])
-    else:
-        propose_id = str(saved["propose_id"])
+        saved = {
+            "propose_id": proposal["propose_id"],
+            "request_digest": digest,
+            "actor": request.actor,
+            "scope": request.scope,
+            "slug": request.slug,
+            "fact": proposal.get("fact"),
+            "source": proposal.get("source"),
+        }
+        _write_json(state_path, saved)
+    propose_id = str(saved["propose_id"])
 
     try:
         result = _run_memory_json(runner, _commit_args(request, propose_id), request)
@@ -83,6 +82,16 @@ def write_fact(
         raise
     _unlink(state_path)
     return result
+
+
+def _request_digest(request: MemoryWriteRequest) -> str | None:
+    fields = asdict(request)
+    try:
+        fields["fact_file"] = request.fact_file.expanduser().read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        # Let propose report the input error instead of committing a stale proposal.
+        return None
+    return text_digest(json.dumps(fields, sort_keys=True, default=str))
 
 
 def _propose_args(request: MemoryWriteRequest) -> list[str]:
@@ -155,8 +164,7 @@ def _run_memory_json(runner: Runner, args: list[str], request: MemoryWriteReques
 
 def _terminal_commit_action(payload: dict) -> str | None:
     error = payload.get("error")
-    message = str(payload.get("message") or "")
-    if error == "validation" and message.startswith("memory fact already exists:"):
+    if error == "validation" and payload.get("same_content") is True:
         return "already_exists"
     if error in {"validation", "permission"}:
         return "discard"
@@ -166,10 +174,10 @@ def _terminal_commit_action(payload: dict) -> str | None:
 def _already_exists_result(
     request: MemoryWriteRequest,
     propose_id: str,
-    saved: dict | None,
+    saved: dict,
 ) -> dict:
     fact = _fact_id(request)
-    if saved and isinstance(saved.get("fact"), str):
+    if isinstance(saved.get("fact"), str):
         fact = str(saved["fact"])
     return {
         "ok": True,

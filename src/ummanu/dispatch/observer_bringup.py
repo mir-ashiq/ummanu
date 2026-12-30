@@ -68,7 +68,9 @@ def _adopt_launch_intent(
 ) -> dict[str, Any] | None:
     """Adopt the live head of an interrupted launch, or hold while its first heartbeat may still come.
 
-    None when the intent has no live head: the caller then abandons it.
+    None when the intent has no live head, or one that was never given its launch prompt and would idle
+    for good. The caller then abandons the intent; such a live head is marked as an abandoned terminal,
+    so it is stopped before a replacement is launched.
     """
     status = observer_head_status(record)
     liveness = observer_alive(record, end=observer_head_end(runtime, record, status), status=status)
@@ -92,12 +94,16 @@ def _adopt_launch_intent(
             reason="a launch intent is still within its grace window and has written no pid yet",
             launches=record.launches,
         )
+    if runtime.host.observer_prompt_unsent(record):
+        record.abandoned_handle = True
+        return None
     attempt = record.pending_launch or record.launches or 1
     now = time.time()
     record.launches = max(record.launches, attempt)
     record.pending_launch = 0
     record.head_possible = True
     record.abandoned_handle = False
+    record.delivery.attempts = 0
     record.state = "running"
     record.state_reason = ""
     record.last_action = "adopted"
@@ -295,7 +301,7 @@ def _launch_observer(
             ref,
             record,
             head=head,
-            reason=f"observer launch intent could not be persisted: {intent}",
+            reason=intent,
         )
     _bind_codex_provider_ingress(runtime, payload, observers, ref, record)
     try:
@@ -399,6 +405,7 @@ def _launch_observer(
     record.bound = True
     record.head_possible = True
     record.workspace_live = True
+    record.delivery.attempts = 0
     record.state = "running"
     record.state_reason = ""
     record.launched_at = now

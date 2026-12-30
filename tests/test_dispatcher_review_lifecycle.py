@@ -16,6 +16,7 @@ from ummanu.checkpoint import CheckpointResult
 from ummanu.dispatch.heartbeat import heartbeat_identity, run_heartbeat_identity
 from ummanu.dispatch.host import CommandHostRuntime
 from ummanu.dispatch.host_runtime import packets as host_packets
+from ummanu.dispatch.pause_ops import settle_interrupted_freeze
 from ummanu.dispatch.review import (
     recover_review_launch,
 )
@@ -76,7 +77,7 @@ from ummanu.runtime.prompt_document import (
     NUDGE_MAX_BYTES,
     PromptDocumentError,
 )
-from ummanu.tasks import TaskReader, TaskWriter, task_audit_for
+from ummanu.tasks import TaskError, TaskReader, TaskWriter, task_audit_for
 
 
 def setUpModule() -> None:
@@ -1555,6 +1556,122 @@ class ProductionPauseTests(unittest.TestCase):
         self.assertEqual(adopted["action"], "worker-launch-adopted")
         self.assertEqual(self.host.calls.count("restart_worker"), 1)
         self.assertEqual(self.record().state, "claimed")
+
+    def interrupt_a_freeze_of_two_cards(self) -> str:
+        """Cut a freeze in the stop of the second worker, as saved so far. Returns the second card."""
+        self.catalog.code_caps["ummanu"] = 2
+        self.runtime.production_tick()
+        self.runtime.production_tick()
+        records = self.runtime.production_state.records(self.runtime.production_state.load())
+        self.assertEqual(sorted(records), [self.ref, "ummanu-511"])
+        stop = self.host.stop_head
+
+        def cut(record, kind, initiator="dispatcher"):
+            if self.host.calls.count("stop_head:worker"):
+                self.host.commit_state()
+                raise KeyboardInterrupt
+            stop(record, kind, initiator)
+
+        with mock.patch.object(self.host, "stop_head", cut), self.assertRaises(KeyboardInterrupt):
+            self.pause("freeze")
+        self.assertFalse(self.runtime.pause.path.exists())
+        self.assertEqual(self.record().handle, "")
+        self.assertGreater(self.record().paused_worker_at, 0)
+        return "ummanu-511"
+
+    def test_a_resume_after_an_interrupted_freeze_brings_its_stopped_worker_back(self) -> None:
+        other = self.interrupt_a_freeze_of_two_cards()
+
+        resumed = self.runtime.resume_pipeline(actor="operator")
+
+        self.assertEqual((resumed["action"], resumed["relaunched"]), ("resumed", [f"{self.ref}:worker"]))
+        records = self.runtime.production_state.records(self.runtime.production_state.load())
+        for ref in (self.ref, other):
+            self.assertTrue(records[ref].handle, ref)
+            self.assertEqual(records[ref].paused_worker_at, 0.0, ref)
+
+    def test_the_tick_after_an_interrupted_freeze_brings_its_stopped_worker_back(self) -> None:
+        self.interrupt_a_freeze_of_two_cards()
+
+        result = self.runtime.production_tick()
+
+        [restored] = [row for row in result["actions"] if row["step"] == "interrupted-freeze"]
+        self.assertEqual((restored["pilot_ref"], restored["relaunched"]), (self.ref, [f"{self.ref}:worker"]))
+        self.assertEqual(self.host.calls.count("restart_worker"), 1)
+        self.assertEqual(self.record().paused_worker_at, 0.0)
+
+        self.runtime.production_tick()
+
+        self.assertEqual(self.host.calls.count("restart_worker"), 1)
+
+    def test_a_second_freeze_after_an_interrupted_one_resumes_both_workers(self) -> None:
+        other = self.interrupt_a_freeze_of_two_cards()
+        self.pause("freeze")
+
+        resumed = self.runtime.resume_pipeline(actor="operator")
+
+        self.assertEqual(resumed["relaunched"], [f"{self.ref}:worker", f"{other}:worker"])
+
+    def test_a_freeze_that_cannot_write_its_flag_is_undone_by_the_next_tick(self) -> None:
+        self.drive_into_review()
+        with (
+            mock.patch.object(self.runtime.pause, "save", side_effect=OSError("disk full")),
+            self.assertRaises(OSError),
+        ):
+            self.pause("freeze")
+        self.assertGreater(self.record().paused_reviewer_at, 0)
+        self.assertFalse(self.legacy_mirror.exists(), "the background roles are not left paused")
+
+        with mock.patch.object(self.runtime, "head_readiness", side_effect=TaskError("backend_unavailable", "x", 1)):
+            self.assertEqual(self.runtime.production_tick()["status"], "degraded")
+        self.assertGreater(self.record().paused_reviewer_at, 0, "a failed relaunch keeps the mark")
+
+        result = self.runtime.production_tick()
+
+        [restored] = [row for row in result["actions"] if row["step"] == "interrupted-freeze"]
+        self.assertEqual(restored["relaunched"], [f"{self.ref}:reviewer"])
+        self.assertEqual(self.record().review_handle, f"review:{self.ref}")
+
+    def test_a_marked_card_with_an_open_red_transition_is_left_to_that_transition(self) -> None:
+        self.interrupt_a_freeze_of_two_cards()
+        payload = self.runtime.production_state.load()
+        records = self.runtime.production_state.records(payload)
+        records[self.ref].worker_continuation.stage = WorkerContinuationStage.RED_TRANSITION_PENDING
+
+        self.assertIsNone(settle_interrupted_freeze(self.runtime, self.ref, records, payload))
+
+        self.assertEqual(records[self.ref].paused_worker_at, 0.0)
+        self.assertNotIn("restart_worker", self.host.calls)
+
+    def test_a_marked_card_whose_worker_is_known_by_its_heartbeat_gets_no_second_worker(self) -> None:
+        self.runtime.production_tick()
+        payload = self.runtime.production_state.load()
+        records = self.runtime.production_state.records(payload)
+        record = records[self.ref]
+        record.handle = record.worker_leaf = ""
+        record.paused_worker_at = time.time()
+        self.assertTrue(record.worker_pid_file)
+        self.runtime.production_state.put_records(payload, records)
+        self.runtime.production_state.save(payload)
+
+        self.runtime.production_tick()
+
+        self.assertNotIn("restart_worker", self.host.calls)
+        self.assertEqual(self.record().paused_worker_at, 0.0)
+
+    def test_a_resume_clears_the_mark_of_a_card_whose_launch_is_still_open(self) -> None:
+        self.drive_into_review()
+        payload = self.runtime.production_state.load()
+        records = self.runtime.production_state.records(payload)
+        records[self.ref].launch_intent = {"role": "review", "run_id": "open-launch", "head": "reviewer"}
+        records[self.ref].paused_worker_at = time.time()
+        self.runtime.production_state.put_records(payload, records)
+        self.runtime.production_state.save(payload)
+
+        resumed = self.runtime.resume_pipeline(actor="operator")
+
+        self.assertEqual(resumed["parked"], [f"{self.ref}:worker"])
+        self.assertEqual(self.record().paused_worker_at, 0.0)
 
     def test_resume_leaves_a_card_that_reported_during_the_freeze_to_the_tick(self) -> None:
         """A relaunched head would start a fresh turn on work that is already finished."""

@@ -46,6 +46,7 @@ from ummanu.webproto.sprint_observers import (
     _event_position,
     _launch_state,
     _observer_record,
+    running_head,
 )
 from ummanu.webproto.sprint_sources import (
     SOURCE_CARDS,
@@ -232,7 +233,7 @@ class SprintSections(SectionSet):
     def head_profiles(self, read: SourceSet) -> Section:
         """The head profile each role runs on, joined against the installed registry.
 
-        Observer: the head the dispatcher's record names (`launched`), else the row's declared
+        Observer: the head the dispatcher's record runs (`launched`), else the row's declared
         profile (`declared` / `none`). Worker and reviewer: the pinned profile (`pinned`), or
         `unpinned` with no profile, since the dispatcher then picks per card.
         """
@@ -268,7 +269,7 @@ class SprintSections(SectionSet):
         ) -> dict[str, Any] | None:
             reference, _status, _current = _subject(sprint)
             record = production.observers.get(reference) or {}
-            return roles(sprint, registry, str(record.get("head") or ""))
+            return roles(sprint, registry, running_head(record))
 
         return read.decide(
             Rule(SOURCE_HEADS, (SOURCE_SPRINTS, SOURCE_HEADS, SOURCE_LIVENESS), with_record),
@@ -529,9 +530,13 @@ class SprintSections(SectionSet):
             base = str(watch.get("base") or "") or "the base"
             started = watch.get("started_at")
             since = f" since {sources.isoformat(float(started))}" if isinstance(started, int | float) else ""
+            reason = f"{current} is merged: the dispatcher is watching the CI of {sha} on {base}{since}"
+            last_state = watch.get("last_state")
+            if isinstance(last_state, str) and last_state:
+                reason += f" ({last_state})"
             return {
                 "state": WAITING_WAITING,
-                "reason": f"{current} is merged: the dispatcher is watching the CI of {sha} on {base}{since}",
+                "reason": reason,
                 "card": current,
             }
 

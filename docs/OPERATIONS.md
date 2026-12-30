@@ -118,8 +118,10 @@ python3 -P -m ummanu secret materialize --instance INSTANCE --target runtime-env
 `secret init` is interactive and shows the recovery phrase once. `reconcile` never decrypts the
 store. A secret's catalog entry names one of two materialisation targets:
 
-- `runtime-env` resolves to the installation's canonical runtime-env path (including the supported
-  override) and takes no `--materialize-path`;
+- `runtime-env` resolves to `runtime.env` of the installation `--instance` names and takes no
+  `--materialize-path`. The override `UMMANU_RUNTIME_ENV_FILE` counts when `UMMANU_INSTANCE` names the same
+  installation. Any other override, and one that names the file of another installation, is refused and
+  nothing is written;
 - `file` writes the env file at `--materialize-path` (`~` expands; a relative path resolves against
   the live root). Every secret naming the same path lands in that one file, written whole. The
   OpenRouter key `openrouter_api_key`, for example, is stored with catalog metadata
@@ -199,12 +201,12 @@ rebuild is its peak. No supported minimum is declared: size the host from `umman
 resource figures.
 
 The model cache is `DATA_DIR/memory/fastembed-cache`, never `/tmp`. `host.memory_threads` sets the
-ONNX Runtime inference limit (default `1`). `ummanu doctor` prints the cache path and warns when
-`data_dir` puts it under a temporary directory.
+ONNX Runtime inference limit (default `1`); parallel searches embed their queries one at a time.
+`ummanu doctor` prints the cache path and warns when `data_dir` puts it under a temporary directory.
 
 The default model uses `qdrant/multilingual-e5-large-onnx` revision
 `66076b8dc6e367337e3e90e6fb309fb0f3addaf6`. The memory extra pins fastembed `0.10.0`,
-ONNX Runtime `1.32.0`, huggingface-hub `2.7.0`, tokenizers `0.23.3` and NumPy `2.5.5`.
+ONNX Runtime `1.32.0`, huggingface-hub `2.8.0`, tokenizers `0.23.3` and NumPy `2.5.5`.
 `ummanu.memory.model.MODEL_FILES` fixes SHA-256 for the graph, external weights, tokenizer and
 three JSON configuration files. Tokenization truncates at 512 tokens and uses the pinned padding
 and special tokens. Documents and queries use attention-masked mean pooling, followed by the
@@ -251,8 +253,12 @@ python3 -P -m ummanu data export --instance INSTANCE [--copy-transcripts]
 
 `data init` creates the local layout and manifest. The memory-fact canon is
 `INSTANCE/state/memory/facts`; the data directory keeps its export and index. `data export` writes
-normalised board, memory, run and transcript exports; without `--copy-transcripts` only a transcript
-inventory is kept.
+normalised board, memory, run, transcript and artifact exports; without `--copy-transcripts` only a
+transcript inventory is kept. Transcripts come from `~/.claude/projects` and from the Codex sessions in
+`DATA_DIR/codex-home`, in the `UMMANU_CODEX_HOME` of the command's own environment, in the legacy Orca
+home and in `~/.codex`. Each workspace's `TASK.md` and `REVIEW.md` come from `DATA_DIR/workspaces` and the
+legacy `~/orca/workspaces`. The command, like `backup create`, prints how many files each place gave and
+warns when an expected one does not exist.
 
 ## Checkpoint writer
 
@@ -276,7 +282,9 @@ upgrade retries.
 Install and upgrade reconcile an installation-owned `po_memory` stdio MCP entry in the installation
 user's `~/.claude.json`, `~/.codex/config.toml` and `DATA_DIR/codex-home`, preserving login state
 and unrelated entries. The command is `PRODUCT_ROOT/.venv/bin/ummanu-memory-po-bridge`; its
-environment names only the grant directory and loopback Memory URL, and no bearer is stored.
+environment names only the grant directory and loopback Memory URL, and no bearer is stored. A Codex
+config that cannot be rewritten without changing another setting is left as it is and the step fails,
+naming the file and what to change by hand.
 
 The entry applies to Claude or Codex processes started afterwards; restart existing sessions to get
 `po_memory`. `ummanu shell` and dispatcher-launched heads use the direct HTTP Memory endpoint with
@@ -388,7 +396,8 @@ workspace: settings, trust, `~/.claude/CLAUDE.md` and the skills the product and
 manifests declare, rewritten at each launch without following anything the head left there. Its
 `projects/` links the workspace to the usual `~/.claude/projects/<workspace>`, so transcript and
 vitality readers are unchanged. The user's hooks, status line and `CLAUDE_CODE_OAUTH_TOKEN` are not
-inherited, so the account comes from `claude_settings` alone.
+inherited, so the account comes from `claude_settings` alone. The cleanup that removes a card's or an
+observer's workspace removes its temp and Claude config directories too; the transcripts stay.
 
 The launcher refuses to start the head, never runs it unconfined, when the kernel lacks Landlock or
 seccomp user notification, or when any root resolves to the home directory or a directory above it.
@@ -547,12 +556,14 @@ The `recovery` object is shared with doctor:
   the file a resource probe reads its key from, with `expected_by`. A resource whose probe runs the
   builtin `--resource openrouter` probe names that file (`UMMANU_OPENROUTER_ENV_FILE`, else
   `~/.hermes/.env`) as its `probe_credential_file`; an installation with no such probe expects none.
-- `paths`, `catalog_envelope_divergences` and `bypasses` are metadata-only. An ambient
+- `paths`, `catalog_envelope_divergences` and `bypasses` are metadata-only. `bypasses` starts from the
+  remote of the repository the checkpoint publishes and is empty until that repository has one. An ambient
   `~/.git-credentials` is a `manual-only` bypass row and never an expected credential file. Every
   unsupported row carries `supported_next_action`.
 
 `doctor` raises secret-store findings when catalog and values diverge, when the key is missing or
-unusable with a non-empty catalog, or when the key is wider than `0600`. It raises
+unusable with a non-empty catalog, when the key is wider than `0600`, and for every stored value the key
+does not open, by secret id. Without a usable key it says that the values were not checked. It raises
 `materialization_divergence`, naming the path, variable and secret id, for every variable
 materialize would drop or overwrite with a different value, and once for a live target file it
 cannot read by variable. It raises `credential_file` for each missing or unverifiable expected
@@ -606,7 +617,11 @@ the active cycle.
 
 `dispatcher.divergences` carries the open count, total and open items (reference, reason, open time).
 `dispatcher.reconciliation` carries the tracked record count, the last tick finish time and the last
-reconciliation pass time (`null` until a pass has run).
+reconciliation pass time (`null` until a pass has run). `dispatcher.state_error` says why the dispatcher state
+file could not be read; it is `null` when the file was read or does not exist yet. With an error `phase` is
+`unavailable` and the other fields taken from that file are blank rather than facts (the pause is stored
+elsewhere and stays true), `status` prints the error in place of the last tick, and `doctor` raises it as a
+dispatcher finding, including under `--offline`.
 
 ## Connecting a project: gate and stale-input recovery
 
@@ -1151,12 +1166,14 @@ and closeout say.
 **`--request-id` is the retry handle.** A close that fails on the store exits `1` and rolls back its
 board writes: run the command again with the same id. If the close had committed, the repeat answers it.
 A repeat of a committed close with other decisions, reason or closeout is
-refused with `validation`, exit `2`.
+refused with `validation`, exit `2`; a close of a closed sprint under another id is refused with exit `3`.
 
 | exit | code | what to do |
 | --- | --- | --- |
 | `2` | `validation` | fix the file the message names and rerun |
 | `3` | `owner_conflict` (`live_work`) | settle the head still running on the disposed card, then repeat |
+| `3` | `owner_conflict` (`closed`) | nothing: the sprint is already closed, and the message names the close on record |
+| `3` | `owner_conflict` (`close_plan_forbidden`) | do what the message names, such as `task decide` or `task dispose-post-merge`, then repeat |
 | `3` | `owner_conflict` (`close_conflict`) | state `already_closed` with the issue's reason, or `already_moved` with `actual: ready`; leave out a card now in Done; repeat |
 | `1` | `backend_unavailable` | repeat the same request id |
 
@@ -1192,8 +1209,9 @@ whose binding sets the field. Nothing else makes a `gh` call.
   and one comment `In progress in sprint sprint:ID (agent factory); please pick another issue.`
 - A closed sprint releases each Issue it claimed unless a Done card of the sprint names it in
   `closes_issues` (`task create --closes-issue`): `--remove-assignee @me` and one comment `Released:
-  sprint sprint:ID closed without a fix; this issue is free again.` Once its Issues are settled, the
-  sprint costs no further calls.
+  sprint sprint:ID closed without a fix; this issue is free again.` An issue that another open or
+  stopped sprint also claims stays taken, without a comment, until the last of them closes. Once its
+  Issues are settled, the sprint costs no further calls.
 - A stopped sprint keeps its claims.
 
 Each comment carries a hidden marker naming the sprint, and the step reads the issue's comments before
@@ -1304,7 +1322,7 @@ removable under the cleanup dirtiness rule. Worker and reviewer heads run with
 `PYTHONPYCACHEPREFIX`, `RUFF_CACHE_DIR` and `MYPY_CACHE_DIR` pointing into `.ummanu-task-env/`; the
 broad receipt lands there; and files the editable install creates in the source tree (for example
 `src/*.egg-info/`) are recorded with their exact digests in the cleanup journal's `generated` map right
-after the install. A file that existed before the install, or that a head later rewrites, stays author work.
+after the install, and dropped once the workspace is gone. A file that existed before the install, or that a head later rewrites, stays author work.
 Tests often start child interpreters with an environment built from scratch, which drops
 `PYTHONPYCACHEPREFIX`, so the venv's site-packages also holds `00-ummanu-task-pycache.pth`: it sets
 `sys.pycache_prefix` to `.ummanu-task-env/pycache` for every interpreter of that venv unless an explicit
@@ -1315,8 +1333,12 @@ When the adapter declares `broad_check` without `broad_check.interpreter`, the c
 `.[dev,typecheck]` is installed into this environment, so worker and reviewer tools and the inner broad suite resolve there.
 That install may need package-index access; an unavailable index is a bring-up failure, never
 permission to install into the production virtualenv. An adapter with no `broad_check` gets a bare
-environment. Adapter setup runs with neither virtualenv active and the production venv off `PATH`. A
-retained older workspace gets the environment on its next rework or review launch. Never run candidate
+environment. Adapter setup runs with neither virtualenv active and the production venv off `PATH`.
+A worker claim records `.ummanu-task-env/setup-ready` only after all setup commands and smoke succeed.
+A kept checkout with only the Python environment's `ready` marker runs the full sequence on the next
+claim, including after an upgrade. Setup commands must tolerate a repeat. Rebuilding the environment
+invalidates the setup marker. A retained older workspace gets the environment on its next rework or
+review launch. Never run candidate
 installs against `PRODUCT_ROOT/.venv`, and never use `PYTHONPATH` to hide or repair an editable install
 that points elsewhere.
 
@@ -1368,6 +1390,13 @@ pass names it under `skipped_ready` and goes on with the next card. A retry refu
 the heads, as for a card back in Ready, keeps the earlier proof; one that finds a head it cannot
 settle, or a head the obligation never recorded, revokes it. An older attempt whose workspace cleanup
 already removed settles its own heads and hands the workspace cut again at that path to the live attempt.
+
+A checkout that was removed and added again by hand, or whose disk got another device number, is no longer
+the one the attempt recorded. The card goes on working in it, cleanup never removes it, and once the
+dispatcher has saved its state each tick reports `workspace-identity-conflict` for that card alone, with the
+fields that differ. Move the card to Blocked and, once its heads have stopped, back to Ready: the new attempt
+records the checkout that is there. For a card that finished meanwhile the cleanup stays `pending`: save what
+the checkout holds and remove it with `git worktree remove`.
 
 1. Read the project's manifest. This step performs no effect and writes nothing, not even the journal
    or its replay cursor:
@@ -1427,7 +1456,8 @@ When a card or sprint starts no head because of `previous cleanup has not verifi
 REF`, never edit the journal files. Find the intent id: `--residue-inventory` without `--project` lists
 every intent under `intents`, observer closeouts included, with `id`, `ref`, `status`, `reason` and
 `next_attempt_at`. Remove the cause the `reason` names, then replay that one intent without waiting for
-its hourly retry:
+its hourly retry. An intent settled over 30 days ago lies in the journal's `settled/` instead of `intents/`,
+and both the list and the replay find it:
 
     ummanu instance-maintenance --instance INSTANCE --settle-cleanup ID
 
@@ -1521,12 +1551,17 @@ Each sprint's decision appears under the `observer-reconcile` step:
   the head is replaced (`observer-relaunched`);
 - `observer-relaunched` — the head was replaced (dead pid, exhausted wake retries, or the no-progress
   ladder). A replacement over a quiet queue sets a launch cooldown;
+- `observer-unreachable` — one batch already cost two replacements, for refused wakes or for no progress,
+  and the last head did not take it either. That head is not replaced for these reasons again (a dead or
+  provider-refused head still is). It is tried again on the capped wake backoff, and the sprint is fenced
+  (`observer_unreachable`) until the head makes progress or acknowledges the batch;
 - `observer-stopped` — the sprint closed or vanished; head stopped, record dropped;
 - `observer-stop-failed` — the host rejected the stop or returned no terminal list; the record stays
   `stop-pending` and the next tick retries;
 - `observer-launch-deferred` — resource not ready, role skill not delivered, bring-up failed, or an old
   terminal could not be closed; the reason is on the record and the next tick retries;
-- `observer-adopted` — a launch intent from a dead tick names a live pid; that head is accepted;
+- `observer-adopted` — a launch intent from a dead tick names a live pid; that head is accepted. A live
+  head whose journal proves it was never given its launch prompt is stopped and launched again instead;
 - `observer-launch-pending` — a launch intent is still inside its pid-wait window;
 - `observer-launch-skipped` — a drain is in progress; a deferred record is created so the sprint is
   visible, and the head launches after `resume`;
@@ -1629,8 +1664,11 @@ resume). Delivery contracts are in
 - `worker-launch-undelivered` / `review-launch-undelivered` (degraded) — the pointer was not accepted
   (`busy`, `blocked`, `update-modal`, `starting`, `unknown-dialog`, or `refused` when found in the
   composer). The launch is not adopted as a claim, whatever the pid. After
-  `UMMANU_LAUNCH_DELIVERY_MAX_ATTEMPTS` (5) the head is stopped and relaunched
-  (`*-launch-undeliverable`). A stop the host will not confirm reports `*-stop-unconfirmed` and keeps the
+  `UMMANU_LAUNCH_DELIVERY_MAX_ATTEMPTS` (5) the head is stopped (`*-launch-undeliverable`).
+  Three consecutive launches stopped without delivery move the card to Blocked for infrastructure.
+  Over a green candidate, a reviewer instead spends the existing `UMMANU_REVIEW_INFRA_RETRY_ATTEMPTS`
+  budget (10), preserving the candidate and held worker. Delivery resets the count.
+  A stop the host will not confirm reports `*-stop-unconfirmed` and keeps the
   intent; nothing is opened beside an unstopped head. A report of `pre-delivery-starting` after bytes were
   written is the normal path for a head still starting.
 - Codex update prompt: preflight sets `dismissed_version` in the runtime `CODEX_HOME` `version.json`,
@@ -1823,9 +1861,10 @@ On release the dispatcher:
    the one its green gate attested when review is skipped (`gh pr merge --merge --match-head-commit`).
    Otherwise pushes that same commit to the card's integration base, fast-forward only; a diverged base is
    rejected, never forced or resolved.
-2. Fast-forwards the project's local checkout onto the new tip (for the product repository this deploys
-   the checkout it runs from). A card based on another card's branch lands on that base; the checkout is
-   refreshed only from the default branch, and a failed refresh there does not send the card back.
+2. Fast-forwards the project's local checkout onto the new tip of the default branch (for the product
+   repository this deploys the checkout it runs from). A card for another integration base lands on that
+   base, and the checkout is still refreshed only from the default branch. A failed refresh does not send
+   the card back.
    The production checkout the dispatcher runs from moves only after the board store is at the new
    tip's schema: the tip is pinned by commit id, its own owed migrations (only those declaring
    `release_safety = "additive"`) are applied under the migration lock with a bounded wait, and then the
@@ -1884,6 +1923,10 @@ the record stays `pause-stop-pending`; the frozen tick retries and goes degraded
 again. A worker or reviewer it refused to stop is warned about the same way, with the card, the role and
 the host's reason, and retried by every frozen tick; until then its head line stays `running`. A head
 stopped on a retry comes back with the resume like the others.
+
+A `freeze` that dies or cannot write its flag leaves the pipeline unpaused. The heads it had already
+stopped come back with the next `resume` or the next tick (step `interrupted-freeze`), whichever is first.
+To hold the host still, run `freeze` again.
 
 Switching mode requires `resume` first; a repeat in the same mode is a `noop`. The flag is
 `<data_dir>/dispatcher/pause.json`; background roles read a legacy mirror that `resume` removes only if
@@ -1957,6 +2000,13 @@ matching live heartbeat is positive liveness; a dead one takes the stall path; m
 keeps the output fallback; a live mismatch is degraded and never authorizes a close, stop, signal,
 adoption or replacement. The raw command override has no heartbeat and stays on output checks.
 
+On a live mismatch the dispatcher still reads the recorded run's journal. A recorded exit proves
+that run ended, without authorising action against the live process. With or without a recorded exit,
+a mismatch that lasts past the wait ceiling brings one operator comment per cycle. The same bound
+applies when nothing can observe the head. The tick reports the current ceiling and evidence, so a
+change to either leaves the comment intact. A launch timestamp alone does not count as observed
+terminal output.
+
 Every fresh progress signal restarts the waiting window, so a ceiling measures silence, not task age. A
 head that printed nothing since launch gets the short first-output window; TUI heads on an alternate
 screen also count the session rollout file's modification time. First breach: one respawn; second:
@@ -1976,7 +2026,13 @@ per review head run (`review_verdict_prompted_run`): a reminder with the verdict
 green and red `task verdict` commands (`review-verdict-prompted`, degraded), recorded as a
 dispatcher comment on the card. A verdict on the next turn ends the wait. Under a confirmed stall, a
 spent reminder, a reviewer that cannot take input (exec profile, suspended) or a refused send takes
-respawn, then Blocked; the respawned head has its own reminder.
+respawn, then Blocked. A replacement reviewer gets its own reminder and card comment even when
+the respawn count stays the same.
+
+The card records each reviewer switch and its reason. Replaying a switch before launch keeps
+the first reason, even if a later probe gives another answer. After another reviewer run, switching
+between the same heads again gets a new comment. A red continuation uses the board's comment
+time so a later retry can record the same decision once.
 
 This idle bounce is a degraded tick and turns `ummanu automations health` red until a healthy tick follows.
 The Blocked move after it is not degraded; the steward reports it as `new_blocked`. Every respawn writes a

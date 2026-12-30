@@ -11,7 +11,8 @@ from pathlib import Path
 from unittest import mock
 
 from tests.login_screen_fixtures import hold_on_login_screen
-from ummanu.codex_provider_events import _range_digest, _read_source
+from ummanu.codex_provider_events import _range_digest, _read_source, shared_source_readings
+from ummanu.dispatch import production
 from ummanu.dispatch.provider_failure import (
     is_provider_unavailable_return,
     provider_failure_for_persisted_run,
@@ -20,6 +21,7 @@ from ummanu.dispatch.provider_failure import (
 from ummanu.dispatch.tui import (
     bind_claude_provider_progress_source,
     prepare_claude_provider_progress_source,
+    provider_progress_for_run,
 )
 from ummanu.dispatch.worker_lifecycle import head_run_binding
 from ummanu.runtime.claude_sessions import claude_project_dir_name
@@ -28,6 +30,7 @@ from ummanu.runtime.head.local_pty import protocol
 from ummanu.runtime.provider_errors import (
     KIND_AUTH,
     KIND_PLAN,
+    KIND_QUOTA,
     KIND_RATE_LIMIT,
     KIND_RECONNECT,
     KIND_SERVER,
@@ -35,6 +38,7 @@ from ummanu.runtime.provider_errors import (
     claude_first_turn_failure,
     codex_first_turn_failure,
     codex_turn_failure,
+    limited_model,
     screen_turn_failure,
     summarize_provider_error,
 )
@@ -84,6 +88,20 @@ class ClassifierTests(unittest.TestCase):
                 found = classify_provider_error(text)
                 assert found is not None
                 self.assertEqual((found.kind, found.status), (kind, status))
+
+    def test_a_limit_of_one_model_family_is_told_from_a_limit_of_the_account(self) -> None:
+        for text, family in (
+            ("You've hit your Opus limit · resets Dec 31, 1am (UTC)", "opus"),
+            ("You've hit your weekly Sonnet limit · resets 1am (UTC)", "sonnet"),
+            ("Opus weekly limit reached ∙ resets 3pm", "opus"),
+            ("Sonnet limit reached ∙ resets 3pm", "sonnet"),
+            ("You've reached your Fable limit for this week.", "fable"),
+            ("claude-opus-high: You've hit your weekly limit · resets 1am (UTC)", ""),
+            ("claude/opus: 5-hour limit reached ∙ resets 3pm", ""),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(limited_model(text), family)
+                self.assertEqual(classify_provider_error(text).kind, KIND_QUOTA)
 
     def test_what_is_not_a_provider_error_is_not_classified(self) -> None:
         for text in (
@@ -278,6 +296,120 @@ def _codex_run(workspace: Path, root: Path, path: Path) -> HeadRun:
         "bound_at": "2026-09-25T22:58:05Z",
     }
     return run.with_fanout_policy({**run.fanout_policy, "provider_source": source})
+
+
+class SharedReadingTests(unittest.TestCase):
+    """One tick's looks at a bound Codex journal share its reading."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "sessions" / "rollout.jsonl"
+        self.path.parent.mkdir()
+        workspace = Path(tmp.name) / "workspace"
+        workspace.mkdir()
+        meta = {"type": "session_meta", "payload": {"session_id": "own", "cwd": str(workspace)}}
+        self.path.write_text(json.dumps(meta) + "\n", encoding="utf-8")
+        self.run_ = _codex_run(workspace, self.path.parent, self.path)
+        self.read: list[int] = []
+        native = Path.open
+
+        def opened(path: Path, *args: object, **options: object):
+            handle = native(path, *args, **options)
+            if path != self.path.resolve():
+                return handle
+            self.read.append(0)
+            read = handle.read
+            tracked = mock.MagicMock(wraps=handle)
+            tracked.__enter__.return_value = tracked
+            tracked.__exit__.side_effect = lambda *_: handle.close()
+
+            def count(size: int = -1) -> bytes:
+                data = read(size)
+                self.read[-1] += len(data)
+                return data
+
+            tracked.read.side_effect = count
+            return tracked
+
+        patched = mock.patch.object(Path, "open", opened)
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def append(self, *events: dict, end: str = "\n") -> int:
+        text = "\n".join(json.dumps(event) for event in events) + end
+        with open(self.path, "a", encoding="utf-8") as handle:
+            handle.write(text)
+        return len(text)
+
+    def look(self) -> tuple[str, str]:
+        """What the progress check and the failure check make of the journal."""
+        progress = provider_progress_for_run(self.run_)
+        self.assertEqual(progress["state"], "observed", progress)
+        return progress["cursor"], provider_failure_for_run(self.run_)["state"]
+
+    def test_the_looks_of_one_tick_read_the_file_once(self) -> None:
+        self.append(started(), completed(CODEX_401))
+        apart = self.look()
+        self.assertEqual(self.read, [self.path.stat().st_size] * 2)
+        self.read.clear()
+
+        def tick(*_: object) -> dict:
+            self.assertEqual((self.look(), self.look()), (apart, apart))
+            return {}
+
+        with mock.patch.object(production, "_production_tick_with_snapshot", side_effect=tick):
+            production._production_tick_work(mock.Mock(), {}, {}, {}, None)
+        self.assertEqual(apart[1], "failed")
+        self.assertEqual([size for size in self.read if size], [self.path.stat().st_size])
+
+    def test_a_grown_journal_is_read_from_its_last_whole_line(self) -> None:
+        self.append(*[started()] * 200)
+        with shared_source_readings():
+            self.look()
+            self.append(started())
+            half = json.dumps(completed(CODEX_401))
+            with open(self.path, "a", encoding="utf-8") as handle:
+                handle.write(half[:40])
+            self.look()
+            with open(self.path, "a", encoding="utf-8") as handle:
+                handle.write(half[40:] + "\n")
+            self.read.clear()
+            together = self.look()
+        self.assertLess(self.read[0], self.path.stat().st_size // 2)
+        self.assertEqual(self.read[1:], [0])
+        self.assertEqual(together, self.look())
+        self.assertEqual(together[1], "failed")
+
+    def test_a_replaced_journal_is_read_whole_again(self) -> None:
+        with shared_source_readings():
+            self.append(*[started()] * 100, completed(CODEX_401))
+            self.assertEqual(self.look()[1], "failed")
+            other = self.path.with_suffix(".new")
+            body = self.path.read_text(encoding="utf-8").replace('"own"', '"new"')
+            other.write_text(body + json.dumps(started()) + "\n", encoding="utf-8")
+            os.replace(other, self.path)
+            self.assertEqual(provider_progress_for_run(self.run_)["state"], "unavailable")
+
+    def test_a_journal_rewritten_in_place_is_read_whole_again(self) -> None:
+        with shared_source_readings():
+            self.append(started(), completed(CODEX_401))
+            self.assertEqual(self.look()[1], "failed")
+            self.path.write_text('{"type":"session_meta"}\n' * 999, encoding="utf-8")
+            self.assertEqual(provider_progress_for_run(self.run_)["state"], "unavailable")
+
+    def test_an_unreadable_look_leaves_nothing_to_build_on(self) -> None:
+        with shared_source_readings():
+            self.append(started())
+            self.look()
+            whole = self.path.read_bytes()
+            self.path.write_bytes(whole + b"\xd0")
+            self.assertEqual(provider_progress_for_run(self.run_)["state"], "unavailable")
+            self.path.write_bytes(whole)
+            self.append(completed(CODEX_401))
+            self.read.clear()
+            self.assertEqual(self.look()[1], "failed")
+            self.assertEqual(self.read[0], self.path.stat().st_size)
 
 
 class LoginScreenTests(unittest.TestCase):
