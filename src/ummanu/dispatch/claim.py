@@ -626,6 +626,9 @@ def _prepare_claim(
     fresh_attempt: bool = False,
 ) -> ClaimHandoff | dict[str, Any]:
     ref = task["ref"]
+    routing = task.get("routing") or {}
+    expected_head_override = str(routing.get("head_override") or "").strip()
+    expected_review_head_override = str(routing.get("review_head_override") or "").strip()
     # Both heads are decided before anything is claimed. A walk that ends with nothing launchable is a
     # claim-skip that names the dead resource.
     try:
@@ -766,6 +769,8 @@ def _prepare_claim(
         worker=worker_id,
         resolved_head=head,
         resolved_review_head=review_head,
+        expected_head_override=expected_head_override,
+        expected_review_head_override=expected_review_head_override,
         slug=task.get("workspace", {}).get("slug") or "",
         base_branch=task.get("workspace", {}).get("base_branch") or "",
         cap=runtime.catalog.head_capacity(),

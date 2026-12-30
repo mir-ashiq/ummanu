@@ -851,6 +851,86 @@ class SqlTaskWriterTests(SqlBoardCase):
         self.assertTrue(replayed["replayed"])
         self.assertEqual(replayed["event_id"], before["event_id"])
 
+    def test_a_claim_with_a_stale_head_override_is_refused(self) -> None:
+        self._set_metadata("ummanu-468", claim="")
+        initial = self.reader.show("ummanu-468")
+        expected_head = str(initial["routing"]["head_override"] or "").strip()
+        expected_review = str(initial["routing"]["review_head_override"] or "").strip()
+        self.writer.edit(role="po", actor="po", reference="ummanu-468", head="claude-opus")
+
+        with self.assertRaisesRegex(TaskError, "head override changed") as raised:
+            self.writer.claim(
+                role="dispatcher",
+                actor="d",
+                reference="ummanu-468",
+                worker="w",
+                resolved_head="old-head",
+                expected_head_override=expected_head,
+                expected_review_head_override=expected_review,
+                request_id="rq-stale-head",
+            )
+        self.assertEqual(raised.exception.code, "claim_conflict")
+        card = self.reader.show("ummanu-468")
+        self.assertEqual((card["state"], card["claim"]["worker"]), ("ready", None))
+        self.assertIsNone(card["routing"]["resolved_worker_head"])
+        self.assertNothingSurvived("rq-stale-head")
+
+        fresh = self.reader.show("ummanu-468")
+        self.writer.claim(
+            role="dispatcher",
+            actor="d",
+            reference="ummanu-468",
+            worker="w",
+            resolved_head="claude-opus",
+            expected_head_override=str(fresh["routing"]["head_override"] or "").strip(),
+            expected_review_head_override=str(fresh["routing"]["review_head_override"] or "").strip(),
+            request_id="rq-fresh-head",
+        )
+        claimed = self.reader.show("ummanu-468")
+        self.assertEqual(claimed["state"], "in_progress")
+        self.assertEqual(claimed["routing"]["resolved_worker_head"], "claude-opus")
+
+    def test_a_claim_with_a_stale_review_head_override_is_refused(self) -> None:
+        self._set_metadata("ummanu-468", claim="")
+        initial = self.reader.show("ummanu-468")
+        expected_head = str(initial["routing"]["head_override"] or "").strip()
+        expected_review = str(initial["routing"]["review_head_override"] or "").strip()
+        self.writer.edit(role="po", actor="po", reference="ummanu-468", review_head="claude-reviewer")
+
+        with self.assertRaisesRegex(TaskError, "review head override changed") as raised:
+            self.writer.claim(
+                role="dispatcher",
+                actor="d",
+                reference="ummanu-468",
+                worker="w",
+                resolved_head="codex-terra",
+                resolved_review_head="old-reviewer",
+                expected_head_override=expected_head,
+                expected_review_head_override=expected_review,
+                request_id="rq-stale-review-head",
+            )
+        self.assertEqual(raised.exception.code, "claim_conflict")
+        card = self.reader.show("ummanu-468")
+        self.assertEqual((card["state"], card["claim"]["worker"]), ("ready", None))
+        self.assertIsNone(card["routing"]["resolved_review_head"])
+        self.assertNothingSurvived("rq-stale-review-head")
+
+        fresh = self.reader.show("ummanu-468")
+        self.writer.claim(
+            role="dispatcher",
+            actor="d",
+            reference="ummanu-468",
+            worker="w",
+            resolved_head="codex-terra",
+            resolved_review_head="claude-reviewer",
+            expected_head_override=str(fresh["routing"]["head_override"] or "").strip(),
+            expected_review_head_override=str(fresh["routing"]["review_head_override"] or "").strip(),
+            request_id="rq-fresh-review-head",
+        )
+        claimed = self.reader.show("ummanu-468")
+        self.assertEqual(claimed["state"], "in_progress")
+        self.assertEqual(claimed["routing"]["resolved_review_head"], "claude-reviewer")
+
     def test_an_edit_waits_for_no_card_lock(self) -> None:
         """A sprint close holds the request lock and then takes card locks, so an edit may not do the reverse."""
         done = []
