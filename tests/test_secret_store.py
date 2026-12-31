@@ -1,3 +1,4 @@
+import argparse
 import base64
 import contextlib
 import copy
@@ -47,6 +48,8 @@ from ummanu.secret_store import (
     store_revision,
 )
 from ummanu.secret_words import RECOVERY_WORDS
+from ummanu.webfront import commands as webfront_commands
+from ummanu.webfront.caddyfile import HASH_SECRET_ID, PASSWORD_SECRET_ID, SESSION_SECRET_ID
 
 # Scrypt at the production work factor costs about a tenth of a second per call;
 # a test that initializes a store in every setUp would spend most of its time
@@ -1996,6 +1999,53 @@ class SecretCliCase(SecretStoreCase):
                 self.assertEqual(target.read_bytes(), b"UNCHANGED=value\n")
                 path.write_bytes(original)
 
+    def test_set_refuses_a_piped_newline_value_for_an_env_bound_secret_before_storing_it(self) -> None:
+        self.initialize()
+        # `echo "$TOKEN" | ...` delivers the newline that echo appends.
+        value = b"piped-by-echo\n"
+        set_command = [
+            "secret",
+            "set",
+            "--instance",
+            str(self.instance_dir),
+            "--id",
+            "service.token",
+            "--scope",
+            "installation",
+            "--purpose",
+            "service credential",
+        ]
+        # The binding travels with the command, as in #1103.
+        code, output, errors = self.run_cli(
+            [*set_command, "--environment", "SERVICE_TOKEN", "--materialize", "runtime-env", "--stdin"],
+            value,
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(output)["error"], "validation")
+        self.assertIn("contains a newline", output)
+        self.assertNotIn("piped-by-echo", output + errors)
+        self.assertEqual(list_secrets(self.instance_dir), ())
+
+        # A bound secret set again with neither flag: the stored binding is what refuses the value.
+        set_secret(
+            self.instance_dir,
+            secret_id="service.token",
+            value=b"first-value",
+            scope="installation",
+            purpose="service credential",
+            actor="tester",
+            environment="SERVICE_TOKEN",
+            materialize={"target": "runtime-env"},
+        )
+        before = self.store_state()
+        code, output, errors = self.run_cli([*set_command, "--stdin"], value)
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(output)["error"], "validation")
+        self.assertIn("contains a newline", output)
+        self.assertNotIn("piped-by-echo", output + errors)
+        self.assertEqual(self.changed_since(before), [])
+        self.assertEqual(read_secret(self.instance_dir, "service.token"), b"first-value")
+
     def test_init_shows_the_phrase_once_and_needs_it_confirmed(self) -> None:
         answers: list[str] = []
         phrase = " ".join(RECOVERY_WORDS[64:80])
@@ -2452,6 +2502,43 @@ class SecretCliCase(SecretStoreCase):
         code, out, _ = self.run_cli(["secret", "list", "--instance", str(self.instance_dir)])
         self.assertEqual(code, 3)
         self.assertIn("not initialized", json.loads(out)["message"])
+
+
+class WebFrontPasswordCase(SecretStoreCase):
+    """`web-front set-password` against a live store, with the hashing step stubbed."""
+
+    def test_a_password_the_env_file_cannot_hold_changes_nothing_in_the_store(self) -> None:
+        self.initialize()
+        stored = (
+            (SESSION_SECRET_ID, b"old-session-secret"),
+            (PASSWORD_SECRET_ID, b"old-password"),
+            (HASH_SECRET_ID, b"old-hash"),
+        )
+        for secret_id, value in stored:
+            set_secret(
+                self.instance_dir,
+                secret_id=secret_id,
+                value=value,
+                scope="installation",
+                purpose="web front",
+                actor="tester",
+            )
+        before = self.store_state()
+        args = argparse.Namespace(
+            instance=str(self.instance_dir), generate=False, caddy="caddy", actor="operator"
+        )
+        # An unclosed quote or a trailing backslash has no env-file serialization.
+        for password in ('"abc', "abc\\"):
+            with (
+                self.subTest(password=password),
+                mock.patch("sys.stdin", io.StringIO(password + "\n")),
+                mock.patch.object(webfront_commands, "hash_password", return_value="new-hash"),
+            ):
+                self.assertEqual(webfront_commands.run_set_password(args), 2)
+        # The session secret is rotated first on success; here no write happened at all.
+        self.assertEqual(self.changed_since(before), [])
+        for secret_id, value in stored:
+            self.assertEqual(read_secret(self.instance_dir, secret_id), value)
 
 
 if __name__ == "__main__":

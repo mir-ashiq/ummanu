@@ -759,7 +759,7 @@ def set_secret(
         if materialize is not None:
             # Refused here, before anything is stored: a value a later `materialize` or `recover` would
             # reject would fail the whole env file, not only this secret.
-            _validate_env_text(value, secret_id, newline_hint=_STDIN_NEWLINE_HINT)
+            validate_env_text(value, secret_id, newline_hint=_STDIN_NEWLINE_HINT)
         entries[secret_id] = _entry(
             secret_id,
             scope=scope,
@@ -1389,7 +1389,7 @@ def _env_value(entry: dict[str, Any], value: bytes) -> str:
 
     Values keep their serialized EnvironmentFile syntax, validated here; runtime consumers decode it.
     """
-    return _validate_env_text(value, entry["id"])
+    return validate_env_text(value, entry["id"])
 
 
 # `echo "$TOKEN" | ummanu secret set --stdin` stores the newline echo appends; the refusal names the
@@ -1400,11 +1400,11 @@ _STDIN_NEWLINE_HINT = (
 )
 
 
-def _validate_env_text(value: bytes, secret_id: str, *, newline_hint: str = "") -> str:
+def validate_env_text(value: bytes, secret_id: str, *, newline_hint: str = "") -> str:
     """One value as an env-file right-hand side, or a refusal.
 
-    Shared by the materialization write and the `set`/`import` pre-store check, so a value that
-    could never be materialized is refused before anything is stored.
+    Shared by the materialization write and the `set` pre-store check, so a value that could never
+    be materialized is refused before anything is stored.
     """
     try:
         text = value.decode("utf-8")
