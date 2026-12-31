@@ -1641,6 +1641,8 @@ class TaskWriter(TaskCreationMixin, DispatcherTaskWrites, SprintGuardMixin, Reco
         worker: str,
         resolved_head: str = "",
         resolved_review_head: str = "",
+        expected_head_override: str | None = None,
+        expected_review_head_override: str | None = None,
         slug: str = "",
         base_branch: str = "",
         cap: int = DEFAULT_HEAD_CAPACITY,
@@ -1728,6 +1730,36 @@ class TaskWriter(TaskCreationMixin, DispatcherTaskWrites, SprintGuardMixin, Reco
             values["slug"] = slug
         if base_branch:
             values["base_branch"] = base_branch
+
+        def check_overrides(latest: dict[str, Any]) -> None:
+            routing = latest.get("routing") or {}
+            if expected_head_override is not None:
+                actual = str(routing.get("head_override") or "").strip()
+                expected = expected_head_override.strip()
+                if actual != expected:
+                    raise TaskError(
+                        "claim_conflict",
+                        f"head override changed from {expected or 'default'!r} to {actual or 'default'!r} "
+                        "after the card was read",
+                        3,
+                    )
+            if expected_review_head_override is not None:
+                actual = str(routing.get("review_head_override") or "").strip()
+                expected = expected_review_head_override.strip()
+                if actual != expected:
+                    raise TaskError(
+                        "claim_conflict",
+                        f"review head override changed from {expected or 'default'!r} to "
+                        f"{actual or 'default'!r} after the card was read",
+                        3,
+                    )
+
+        check_expected = (
+            check_overrides
+            if existing is None
+            and (expected_head_override is not None or expected_review_head_override is not None)
+            else None
+        )
         # Write claim metadata only after the transition effect is proven.
         result = self._transition_card(
             reference=reference,
@@ -1738,6 +1770,7 @@ class TaskWriter(TaskCreationMixin, DispatcherTaskWrites, SprintGuardMixin, Reco
             request_id=request_id,
             # The dispatcher's claim pass skips this code and goes on to the next Ready card.
             archived_refusal="claim_conflict" if existing is None else "",
+            before_effect=check_expected,
             finish=lambda _card: self.client.call(
                 "saveTaskMetadata",
                 task_id=_task_number(task),
@@ -2049,6 +2082,7 @@ class TaskWriter(TaskCreationMixin, DispatcherTaskWrites, SprintGuardMixin, Reco
         po_session: str | None = None,
         rejected_candidate: dict[str, Any] | None = None,
         archived_refusal: str = "",
+        before_effect: Callable[[dict[str, Any]], None] | None = None,
         finish: Callable[[Any], None] | None = None,
     ) -> MutationResult:
         """Run a Card state edge through the typed adapter.
@@ -2068,8 +2102,14 @@ class TaskWriter(TaskCreationMixin, DispatcherTaskWrites, SprintGuardMixin, Reco
                 ),
                 self._mutation(),
             ):
-                if archived_refusal:
-                    _check_open(self.reader.show(reference), archived_refusal)
+                if before_effect is not None and self._transactional:
+                    self.audit.hold_requests()
+                if archived_refusal or before_effect is not None:
+                    latest = self.reader.show(reference)
+                    if archived_refusal:
+                        _check_open(latest, archived_refusal)
+                    if before_effect is not None:
+                        before_effect(latest)
 
                 def finish_with_decline(entity: Any) -> None:
                     if finish is not None:
@@ -2328,8 +2368,10 @@ class TaskWriter(TaskCreationMixin, DispatcherTaskWrites, SprintGuardMixin, Reco
 
         def mutation(task: dict[str, Any]) -> Any:
             # The staged request holds the store's request lock, which every claim and move takes too, so
-            # only this read is safe from a claim that committed after the caller's.
-            if self.reader.show(reference)["state"] not in EDITABLE_STATES:
+            # only this read is safe from a claim or archive that committed after the caller's.
+            latest = self.reader.show(reference)
+            _check_open(latest, "edit_forbidden")
+            if latest["state"] not in EDITABLE_STATES:
                 raise TaskError("edit_forbidden", "edit requires a card in Issues, Ready or Blocked", 3)
             number = _task_number(task)
             update: dict[str, Any] = {}

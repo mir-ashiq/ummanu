@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
@@ -366,8 +367,13 @@ class MutationEventTransaction:
         try:
             effect()
         except Exception:
+            from ummanu.kernel.errors import TaskError
+
             # The only correct discard: `effect` raised, so by its contract nothing was applied.
-            self.canon.audit.discard(self.request_id, self.event.to_record(self.request_id))
+            # After a failed SQL statement the transaction takes no further one, and its rollback
+            # drops the staged record anyway.
+            with contextlib.suppress(TaskError):
+                self.canon.audit.discard(self.request_id, self.event.to_record(self.request_id))
             raise
         # The effect completed: from here the record survives every outcome.
         result = self._confirm_or_raise(

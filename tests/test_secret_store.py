@@ -154,9 +154,15 @@ class InitCase(SecretStoreCase):
 
     def test_init_refuses_when_any_part_of_a_store_remains(self) -> None:
         self.initialize()
-        set_secret(self.instance_dir, secret_id="a.token", value=b"v", scope="installation", purpose="p", actor="t")
+        set_secret(
+            self.instance_dir, secret_id="a.token", value=b"v", scope="installation", purpose="p", actor="t"
+        )
         secrets = self.instance_dir / "secrets"
-        for lost in ((CATALOG_NAME, KEY_PARAMS_NAME), (KEY_PARAMS_NAME,), (CATALOG_NAME, KEY_PARAMS_NAME, KEY_NAME)):
+        for lost in (
+            (CATALOG_NAME, KEY_PARAMS_NAME),
+            (KEY_PARAMS_NAME,),
+            (CATALOG_NAME, KEY_PARAMS_NAME, KEY_NAME),
+        ):
             with self.subTest(lost=lost):
                 kept = {name: (secrets / name).read_bytes() for name in lost}
                 for name in lost:
@@ -164,7 +170,10 @@ class InitCase(SecretStoreCase):
                 before = self.store_state()
                 with self.assertRaises(SecretStoreStateError) as caught:
                     initialize_store(self.instance_dir, phrase=self.phrase, actor="tester")
-                self.assertIn(f"incomplete: {', '.join(f'secrets/{n}' for n in lost if n != KEY_NAME)}", str(caught.exception))
+                self.assertIn(
+                    f"incomplete: {', '.join(f'secrets/{n}' for n in lost if n != KEY_NAME)}",
+                    str(caught.exception),
+                )
                 self.assertEqual(self.store_state(), before)
                 finding = " ".join(secret_store.store_findings(self.instance_dir))
                 self.assertNotIn("secret init", finding)
@@ -401,17 +410,94 @@ class RoundTripCase(SecretStoreCase):
     def test_an_env_bound_secret_keeps_refusing_the_newline_across_value_kinds(self) -> None:
         for value in (b"value\n", b"line-one\nline-two", b"carriage\r-return", b"nul\x00byte"):
             with self.subTest(value=value), self.assertRaises(SecretStoreValidationError):
-                    set_secret(
-                        self.instance_dir,
-                        secret_id="service.token",
-                        value=value,
-                        scope="installation",
-                        purpose="service credential",
-                        actor="tester",
-                        environment="SERVICE_TOKEN",
-                        materialize={"target": "runtime-env"},
-                    )
+                set_secret(
+                    self.instance_dir,
+                    secret_id="service.token",
+                    value=value,
+                    scope="installation",
+                    purpose="service credential",
+                    actor="tester",
+                    environment="SERVICE_TOKEN",
+                    materialize={"target": "runtime-env"},
+                )
         self.assertEqual(list_secrets(self.instance_dir), ())
+
+    def test_rotating_a_value_without_flags_keeps_the_stored_binding(self) -> None:
+        set_secret(
+            self.instance_dir,
+            secret_id="service.token",
+            value=b"first-value",
+            scope="installation",
+            purpose="service credential",
+            actor="tester",
+            environment="SERVICE_TOKEN",
+            materialize={"target": "runtime-env"},
+        )
+
+        # A rotation that repeats neither flag keeps the binding and reports it.
+        rotated = set_secret(
+            self.instance_dir,
+            secret_id="service.token",
+            value=b"second-value",
+            scope="installation",
+            purpose="service credential",
+            actor="tester",
+        )
+        self.assertEqual(rotated.environment, "SERVICE_TOKEN")
+        self.assertEqual(rotated.materialize, {"target": "runtime-env", "order": 0})
+
+        env_path = materialize_secrets(self.instance_dir)[0].path
+        env_text = env_path.read_text(encoding="utf-8")
+        self.assertIn("SERVICE_TOKEN=second-value", env_text)
+
+    def test_rotating_a_value_with_materialize_none_removes_the_binding(self) -> None:
+        # Two variables, as in the report: the file is rewritten while the other secret still
+        # claims it, so the removed binding's line is gone after the next materialize.
+        for secret_id, variable, value in (
+            ("service.token", "SERVICE_TOKEN", b"first-value"),
+            ("other.token", "OTHER_TOKEN", b"other-value"),
+        ):
+            set_secret(
+                self.instance_dir,
+                secret_id=secret_id,
+                value=value,
+                scope="installation",
+                purpose="service credential",
+                actor="tester",
+                environment=variable,
+                materialize={"target": "runtime-env"},
+            )
+        env_path = materialize_secrets(self.instance_dir)[0].path
+        self.assertIn("SERVICE_TOKEN=first-value", env_path.read_text(encoding="utf-8"))
+
+        rotated = set_secret(
+            self.instance_dir,
+            secret_id="service.token",
+            value=b"second-value",
+            scope="installation",
+            purpose="service credential",
+            actor="tester",
+            materialize=None,
+        )
+        self.assertIsNone(rotated.materialize)
+        self.assertEqual(rotated.environment, "SERVICE_TOKEN")
+
+        materialize_secrets(self.instance_dir)
+        env_text = env_path.read_text(encoding="utf-8")
+        self.assertNotIn("SERVICE_TOKEN", env_text)
+        self.assertIn("OTHER_TOKEN=other-value", env_text)
+
+    def test_a_new_secret_without_flags_still_gets_no_binding(self) -> None:
+        result = set_secret(
+            self.instance_dir,
+            secret_id="plain.value",
+            value=b"a value that is never materialized",
+            scope="installation",
+            purpose="kept for recovery only",
+            actor="tester",
+        )
+        self.assertIsNone(result.environment)
+        self.assertIsNone(result.materialize)
 
     def test_multiline_and_binary_values_survive_unchanged(self) -> None:
         multiline = b"-----BEGIN CERTIFICATE-----\nline one\r\nline two\n\n  trailing spaces   \n"
@@ -1169,8 +1255,14 @@ class RemoveCase(EnvStoreCase):
     def test_a_path_or_override_that_cannot_be_used_hides_no_leftover_and_blocks_no_removal(self) -> None:
         def store(secret_id: str, path: str) -> None:
             set_secret(
-                self.instance_dir, secret_id=secret_id, value=b"v", scope="installation", purpose="p", actor="t",
-                environment=secret_id.upper(), materialize={"target": "file", "path": path},
+                self.instance_dir,
+                secret_id=secret_id,
+                value=b"v",
+                scope="installation",
+                purpose="p",
+                actor="t",
+                environment=secret_id.upper(),
+                materialize={"target": "file", "path": path},
             )
 
         store("only", "only.env")
@@ -1192,8 +1284,14 @@ class RemoveCase(EnvStoreCase):
     def test_a_file_that_cannot_be_inspected_is_named_and_removal_goes_on(self) -> None:
         for secret_id, path in (("far", "/far/x.env"), ("near", "near.env")):
             set_secret(
-                self.instance_dir, secret_id=secret_id, value=b"v", scope="installation", purpose="p", actor="t",
-                environment=secret_id.upper(), materialize={"target": "file", "path": path},
+                self.instance_dir,
+                secret_id=secret_id,
+                value=b"v",
+                scope="installation",
+                purpose="p",
+                actor="t",
+                environment=secret_id.upper(),
+                materialize={"target": "file", "path": path},
             )
         (self.instance_dir / "near.env").write_text("NEAR=v\n", encoding="utf-8")
         with mock.patch.dict(os.environ, {"UMMANU_RUNTIME_ENV_FILE": "~no-such-user-here/r.env"}):
@@ -1214,8 +1312,14 @@ class RemoveCase(EnvStoreCase):
         own = self.instance_dir / "runtime.env"
         own.write_text(LIVE_RUNTIME_ENV, encoding="utf-8")
         set_secret(
-            self.instance_dir, secret_id="a", value=b"v", scope="installation", purpose="p", actor="t",
-            environment="A", materialize={"target": "file", "path": "runtime.env"},
+            self.instance_dir,
+            secret_id="a",
+            value=b"v",
+            scope="installation",
+            purpose="p",
+            actor="t",
+            environment="A",
+            materialize={"target": "file", "path": "runtime.env"},
         )
         with self.assertRaisesRegex(SecretStoreStateError, "still holds other secrets"):
             remove_secret(self.instance_dir, secret_id="a", actor="t", delete_file=True)
@@ -1223,8 +1327,14 @@ class RemoveCase(EnvStoreCase):
 
     def test_no_file_of_the_store_is_written_named_or_deleted_as_a_target(self) -> None:
         set_secret(
-            self.instance_dir, secret_id="bad", value=b"v", scope="installation", purpose="p", actor="t",
-            environment="BAD", materialize={"target": "file", "path": f"secrets/{KEY_NAME}"},
+            self.instance_dir,
+            secret_id="bad",
+            value=b"v",
+            scope="installation",
+            purpose="p",
+            actor="t",
+            environment="BAD",
+            materialize={"target": "file", "path": f"secrets/{KEY_NAME}"},
         )
         before = self.store_state()
         with self.assertRaisesRegex(SecretStoreStateError, "file of the secret store"):
@@ -1238,8 +1348,14 @@ class RemoveCase(EnvStoreCase):
     def test_two_spellings_of_one_file_count_as_one_target(self) -> None:
         for secret_id, path in (("one", "out/x.env"), ("two", "out/../out/x.env")):
             set_secret(
-                self.instance_dir, secret_id=secret_id, value=b"v", scope="installation", purpose="p", actor="t",
-                environment=secret_id.upper(), materialize={"target": "file", "path": path},
+                self.instance_dir,
+                secret_id=secret_id,
+                value=b"v",
+                scope="installation",
+                purpose="p",
+                actor="t",
+                environment=secret_id.upper(),
+                materialize={"target": "file", "path": path},
             )
         secret_store.materialize_secrets(self.instance_dir, target="file")
         with self.assertRaisesRegex(SecretStoreStateError, "still holds other secrets"):
@@ -1474,9 +1590,7 @@ class MaterializeCase(EnvStoreCase):
         )
         catalog = self.catalog()
         used_orders = [
-            entry["materialize"]["order"]
-            for entry in catalog["secrets"]
-            if entry.get("materialize")
+            entry["materialize"]["order"] for entry in catalog["secrets"] if entry.get("materialize")
         ]
         for entry in catalog["secrets"]:
             if entry["id"] == "app.key":
@@ -1663,7 +1777,9 @@ class ObservabilityCase(SecretStoreCase):
             )
         self.damage("service.api-token")
         secret_store.value_path(self.instance_dir, "service.other").write_text("{", encoding="utf-8")
-        secret_store.value_path(self.instance_dir, "service.nested").write_text("[" * 200_000, encoding="utf-8")
+        secret_store.value_path(self.instance_dir, "service.nested").write_text(
+            "[" * 200_000, encoding="utf-8"
+        )
 
         findings = secret_store.store_findings(self.instance_dir)
 
@@ -2001,8 +2117,14 @@ class SecretCliCase(SecretStoreCase):
         target = self.instance_dir / "only.env"
         for flags, field, there in ([], "leftover_file", True), (["--delete-file"], "deleted_file", False):
             set_secret(
-                self.instance_dir, secret_id="only", value=b"v", scope="installation", purpose="p", actor="t",
-                environment="ONLY", materialize={"target": "file", "path": "only.env"},
+                self.instance_dir,
+                secret_id="only",
+                value=b"v",
+                scope="installation",
+                purpose="p",
+                actor="t",
+                environment="ONLY",
+                materialize={"target": "file", "path": "only.env"},
             )
             secret_store.materialize_secrets(self.instance_dir)
             code, out, _ = self.run_cli(
@@ -2216,6 +2338,91 @@ class SecretCliCase(SecretStoreCase):
         )
         self.assertEqual(code, 3)
         self.assertIn("no secret named", json.loads(out)["message"])
+
+    def test_set_without_flags_keeps_the_stored_binding_through_the_cli(self) -> None:
+        self.initialize()
+        source = Path(self.tmpdir.name) / "runtime.env"
+        source.write_text(LIVE_RUNTIME_ENV, encoding="utf-8")
+        target = Path(self.tmpdir.name) / "out" / "runtime.env"
+        code, _, _ = self.run_cli(
+            [
+                "secret",
+                "import",
+                "--instance",
+                str(self.instance_dir),
+                "--file",
+                str(source),
+                "--scope",
+                "installation",
+                "--purpose",
+                "board api",
+            ]
+        )
+        self.assertEqual(code, 0)
+        stored = {entry["id"]: entry for entry in list_secrets(self.instance_dir)}
+        binding = stored["example_api_token"]["materialize"]
+
+        # A rotation that repeats no binding flag keeps the stored binding and reports it.
+        code, out, _ = self.run_cli(
+            [
+                "secret",
+                "set",
+                "--instance",
+                str(self.instance_dir),
+                "--id",
+                "example_api_token",
+                "--scope",
+                "installation",
+                "--purpose",
+                "board api",
+                "--stdin",
+            ],
+            stdin=b"rotated-value",
+        )
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertFalse(report["created"])
+        self.assertEqual(report["environment"], "EXAMPLE_API_TOKEN")
+        self.assertEqual(report["materialize"], binding)
+        self.assertNotIn("rotated-value", out)
+
+        bound = {"UMMANU_INSTANCE": str(self.instance_dir), "UMMANU_RUNTIME_ENV_FILE": str(target)}
+        with mock.patch.dict(os.environ, bound):
+            code, _, _ = self.run_cli(["secret", "materialize", "--instance", str(self.instance_dir)])
+        self.assertEqual(code, 0)
+        self.assertIn("EXAMPLE_API_TOKEN=rotated-value", target.read_text(encoding="utf-8"))
+
+        # An explicit `--materialize none` removes the binding; the other secret's line keeps
+        # the file rewritten, so the removed variable leaves it.
+        code, out, _ = self.run_cli(
+            [
+                "secret",
+                "set",
+                "--instance",
+                str(self.instance_dir),
+                "--id",
+                "example_api_token",
+                "--scope",
+                "installation",
+                "--purpose",
+                "board api",
+                "--materialize",
+                "none",
+                "--stdin",
+            ],
+            stdin=b"third-value",
+        )
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertIsNone(report["materialize"])
+        self.assertEqual(report["environment"], "EXAMPLE_API_TOKEN")
+
+        with mock.patch.dict(os.environ, bound):
+            code, _, _ = self.run_cli(["secret", "materialize", "--instance", str(self.instance_dir)])
+        self.assertEqual(code, 0)
+        env_text = target.read_text(encoding="utf-8")
+        self.assertNotIn("EXAMPLE_API_TOKEN", env_text)
+        self.assertIn("EXAMPLE_API_USER=ummanu", env_text)
 
     def test_a_file_target_needs_its_path_on_the_command_line(self) -> None:
         self.initialize()

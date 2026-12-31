@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ummanu.board.completion_evidence import CODE_FENCE
 from ummanu.board.extension_bag import EXTENSION_BAG
 from ummanu.board.owner_handover import MARK_KEYS, OWNER_ESCALATION, attention_record, waiting_owner
 from ummanu.board.schema_gate import SchemaAssessment, SchemaOwed, require
@@ -219,9 +220,13 @@ def needs_human_section(text: str) -> str | None:
         body: list[str] = []
         # What each part says: the opening, then one part per sub-heading, by its text or its bare title.
         parts: list[tuple[str, list[str]]] = [("", [])]
+        fenced = False
         for following in lines[index + 1 :]:
             body.append(following)
-            if heading := _MARKDOWN_HEADING.match(following):
+            if CODE_FENCE.match(following):
+                fenced = not fenced
+                parts[-1][1].append(following)
+            elif not fenced and (heading := _MARKDOWN_HEADING.match(following)):
                 if len(heading.group(1)) <= level:
                     body.pop()
                     break

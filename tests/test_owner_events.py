@@ -230,6 +230,19 @@ class EntityTests(unittest.TestCase):
             "### Rotate the key\n#7 waits",
         )
 
+    def test_the_needs_a_human_section_ignores_headings_inside_code_fences(self) -> None:
+        fenced = "```bash\n# rotate the key\nummanu secret set relay\n```"
+        tilded = "~~~sh\n# check status\nummanu status\n~~~"
+        for body, expected in (
+            (f"{fenced}\n## Next section\nignored", fenced),
+            (f"{tilded}\n## Next section\nignored", tilded),
+            (fenced, fenced),
+            ("```bash\n### Not a sub-heading\necho hi\n```\n## Next\nignored", "```bash\n### Not a sub-heading\necho hi\n```"),
+            ("```inline``` code\n## Next\nignored", "```inline``` code"),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(needs_human_section("## Needs a human\n" + body), expected)
+
 
 # --- the stay-unread rule and mark-read -----------------------------------------------------------
 

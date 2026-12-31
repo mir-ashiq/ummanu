@@ -815,6 +815,122 @@ class SqlTaskWriterTests(SqlBoardCase):
         self.assertEqual((card["state"], card["description"] == "late"), ("in_progress", False))
         self.assertNothingSurvived("rq-edit")
 
+    def test_an_edit_of_an_archived_card_is_refused_and_pre_archive_replay_still_succeeds(self) -> None:
+        self._set_metadata("ummanu-468", claim="")
+        before = self.writer.edit(
+            role="po",
+            actor="po",
+            reference="ummanu-468",
+            title="Before archive",
+            request_id="rq-edit-before-archive",
+        )
+        self.writer.archive(role="po", actor="po", reference="ummanu-468", reason="old")
+        for state in ("issues", "ready", "blocked"):
+            with self.subTest(state=state):
+                self._place("ummanu-468", state)
+                request_id = f"rq-edit-archived-{state}"
+                with self.assertRaisesRegex(TaskError, "archived") as raised:
+                    self.writer.edit(
+                        role="po",
+                        actor="po",
+                        reference="ummanu-468",
+                        title="After archive",
+                        request_id=request_id,
+                    )
+                self.assertEqual(raised.exception.code, "edit_forbidden")
+                card = self.reader.show("ummanu-468")
+                self.assertEqual((card["closed"], card["state"], card["title"]), (True, state, "Before archive"))
+                self.assertNothingSurvived(request_id)
+        replayed = self.writer.edit(
+            role="po",
+            actor="po",
+            reference="ummanu-468",
+            title="Before archive",
+            request_id="rq-edit-before-archive",
+        )
+        self.assertTrue(replayed["replayed"])
+        self.assertEqual(replayed["event_id"], before["event_id"])
+
+    def test_a_claim_with_a_stale_head_override_is_refused(self) -> None:
+        self._set_metadata("ummanu-468", claim="")
+        initial = self.reader.show("ummanu-468")
+        expected_head = str(initial["routing"]["head_override"] or "").strip()
+        expected_review = str(initial["routing"]["review_head_override"] or "").strip()
+        self.writer.edit(role="po", actor="po", reference="ummanu-468", head="claude-opus")
+
+        with self.assertRaisesRegex(TaskError, "head override changed") as raised:
+            self.writer.claim(
+                role="dispatcher",
+                actor="d",
+                reference="ummanu-468",
+                worker="w",
+                resolved_head="old-head",
+                expected_head_override=expected_head,
+                expected_review_head_override=expected_review,
+                request_id="rq-stale-head",
+            )
+        self.assertEqual(raised.exception.code, "claim_conflict")
+        card = self.reader.show("ummanu-468")
+        self.assertEqual((card["state"], card["claim"]["worker"]), ("ready", None))
+        self.assertIsNone(card["routing"]["resolved_worker_head"])
+        self.assertNothingSurvived("rq-stale-head")
+
+        fresh = self.reader.show("ummanu-468")
+        self.writer.claim(
+            role="dispatcher",
+            actor="d",
+            reference="ummanu-468",
+            worker="w",
+            resolved_head="claude-opus",
+            expected_head_override=str(fresh["routing"]["head_override"] or "").strip(),
+            expected_review_head_override=str(fresh["routing"]["review_head_override"] or "").strip(),
+            request_id="rq-fresh-head",
+        )
+        claimed = self.reader.show("ummanu-468")
+        self.assertEqual(claimed["state"], "in_progress")
+        self.assertEqual(claimed["routing"]["resolved_worker_head"], "claude-opus")
+
+    def test_a_claim_with_a_stale_review_head_override_is_refused(self) -> None:
+        self._set_metadata("ummanu-468", claim="")
+        initial = self.reader.show("ummanu-468")
+        expected_head = str(initial["routing"]["head_override"] or "").strip()
+        expected_review = str(initial["routing"]["review_head_override"] or "").strip()
+        self.writer.edit(role="po", actor="po", reference="ummanu-468", review_head="claude-reviewer")
+
+        with self.assertRaisesRegex(TaskError, "review head override changed") as raised:
+            self.writer.claim(
+                role="dispatcher",
+                actor="d",
+                reference="ummanu-468",
+                worker="w",
+                resolved_head="codex-terra",
+                resolved_review_head="old-reviewer",
+                expected_head_override=expected_head,
+                expected_review_head_override=expected_review,
+                request_id="rq-stale-review-head",
+            )
+        self.assertEqual(raised.exception.code, "claim_conflict")
+        card = self.reader.show("ummanu-468")
+        self.assertEqual((card["state"], card["claim"]["worker"]), ("ready", None))
+        self.assertIsNone(card["routing"]["resolved_review_head"])
+        self.assertNothingSurvived("rq-stale-review-head")
+
+        fresh = self.reader.show("ummanu-468")
+        self.writer.claim(
+            role="dispatcher",
+            actor="d",
+            reference="ummanu-468",
+            worker="w",
+            resolved_head="codex-terra",
+            resolved_review_head="claude-reviewer",
+            expected_head_override=str(fresh["routing"]["head_override"] or "").strip(),
+            expected_review_head_override=str(fresh["routing"]["review_head_override"] or "").strip(),
+            request_id="rq-fresh-review-head",
+        )
+        claimed = self.reader.show("ummanu-468")
+        self.assertEqual(claimed["state"], "in_progress")
+        self.assertEqual(claimed["routing"]["resolved_review_head"], "claude-reviewer")
+
     def test_an_edit_waits_for_no_card_lock(self) -> None:
         """A sprint close holds the request lock and then takes card locks, so an edit may not do the reverse."""
         done = []
@@ -840,6 +956,29 @@ class SqlTaskWriterTests(SqlBoardCase):
             self.writer.edit(role="po", actor="po", reference="ummanu-468", title="New", request_id="rq-sql")
         self.assertNotIn("transaction is aborted", str(raised.exception))
         self.assertNothingSurvived("rq-sql")
+
+    def test_a_failed_move_statement_answers_with_its_own_cause(self) -> None:
+        self._place("ummanu-468", "in_progress")
+        original = psycopg.Cursor.execute
+
+        def failing(cursor, query, *args, **kwargs):
+            if str(query).startswith("UPDATE tasks SET state = "):
+                return original(cursor, "SELECT * FROM no_such_table")
+            return original(cursor, query, *args, **kwargs)
+
+        with mock.patch.object(psycopg.Cursor, "execute", failing), self.assertRaises(TaskError) as raised:
+            self.writer.move(
+                role="dispatcher",
+                actor="d",
+                reference="ummanu-468",
+                target="validate",
+                reason="submit",
+                request_id="rq-move-sql",
+            )
+        self.assertIn("no_such_table", str(raised.exception))
+        self.assertNotIn("transaction is aborted", str(raised.exception))
+        self.assertEqual(self.reader.show("ummanu-468")["state"], "in_progress")
+        self.assertNothingSurvived("rq-move-sql")
 
     def test_a_failed_mutation_leaves_neither_effect_nor_claim(self) -> None:
         from ummanu.tasks import TaskError

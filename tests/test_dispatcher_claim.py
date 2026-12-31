@@ -748,3 +748,13 @@ class ClaimBoundaryTests(unittest.TestCase):
         self.assertEqual(self.payload["attempts"][0]["attempt_id"], record.attempt_id)
         launch.assert_called_once()
         self.assertTrue(launch.call_args.kwargs["require_existing_workspace"])
+
+    def test_prepare_claim_passes_read_head_overrides_to_writer(self):
+        self.task["routing"] = {
+            "head_override": "codex-terra",
+            "review_head_override": "claude-reviewer",
+        }
+        self.prepare()
+        kwargs = self.runtime.writer.claim.call_args.kwargs
+        self.assertEqual(kwargs["expected_head_override"], "codex-terra")
+        self.assertEqual(kwargs["expected_review_head_override"], "claude-reviewer")
